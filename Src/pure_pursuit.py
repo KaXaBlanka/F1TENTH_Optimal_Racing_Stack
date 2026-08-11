@@ -39,8 +39,10 @@ import os
 WHEELBASE = 0.33          # F1TENTH axle distance [m]
 
 # Adaptive lookahead: l_d = L_MIN + K_LOOKAHEAD * v
-L_MIN = 0.5              # Minimum lookahead distance [m] (tight corners)
-K_LOOKAHEAD = 0.35        # Lookahead time horizon [s] — l_d grows with speed
+L_MIN = 0.6              # Minimum lookahead distance [m] (tight corners, raised for stability)
+K_LOOKAHEAD = 0.45        # Lookahead time horizon [s] — l_d grows with speed (raised to prevent high-speed oscillations)
+HAIRPIN_LOOKAHEAD = 0.45  # Reduced lookahead for hairpin sections [m]
+HAIRPIN_KAPPA = 0.4       # Curvature threshold for hairpin lookahead reduction [1/m]
 
 # Steering limits
 MAX_STEERING = 0.4189     # Maximum steering angle [rad] (~24°)
@@ -49,8 +51,20 @@ MAX_STEERING = 0.4189     # Maximum steering angle [rad] (~24°)
 SEARCH_WINDOW = 40        # Local search window (±points around last known index)
 
 # Speed control
-SPEED_SMOOTHING = 0.7     # Exponential smoothing factor for speed commands (0–1)
-                          # Higher = smoother speed changes, slower response
+SPEED_SMOOTHING = 0.3     # Exponential smoothing factor for speed commands (0–1)
+                          # Reduced from 0.7 for faster braking response
+
+# Velocity lookahead (speed anticipation)
+LOOKAHEAD_VELOCITY_DISTANCE = 8.0  # Look ahead this far [m] for upcoming slow zones (increased for high-speed braking)
+LOOKAHEAD_VELOCITY_POINTS = 16     # ~8.0m / 0.5m waypoint spacing = 16 waypoints
+
+# Steering-angle speed attenuation
+STEER_ATTEN_THRESHOLD = 0.262  # 15° in radians — attenuation kicks in above this
+STEER_SPEED_ATTEN = 0.40       # Max speed reduction fraction at full steering lock
+
+# Cross-track error (CTE) speed attenuation
+CTE_HOLD_THRESHOLD = 0.15   # CTE increase [m] that triggers speed hold
+CTE_SPEED_CAP_FACTOR = 0.85 # Cap target speed to this fraction when CTE is growing
 
 
 def load_raceline(filename):
@@ -163,33 +177,45 @@ def find_lookahead_target(pose_x, pose_y, waypoints, closest_idx, lookahead_dist
 
 def get_target_speed(closest_idx, lookahead_idx, v_targets, num_avg=5):
     """
-    Compute the target speed for the current position.
+    Compute the target speed using an extended velocity lookahead window.
     
-    Uses the minimum speed in the upcoming window [closest_idx, lookahead_idx]
-    to ensure the car starts braking BEFORE entering a slow zone.
-    We also look a few points ahead of the lookahead for anticipation.
+    Instead of reading the target speed at the current position, we scan
+    ahead by max(geometric_lookahead_span, LOOKAHEAD_VELOCITY_POINTS) and
+    return the MINIMUM speed in that window. This forces the controller
+    to begin straight-line braking BEFORE arriving at the slow zone.
+    
+    The velocity lookahead is independent of the steering lookahead distance:
+    - Steering lookahead (l_d) determines WHERE to aim (~3m at high speed)
+    - Velocity lookahead determines WHEN to brake (~5m ahead, always)
     """
     N = len(v_targets)
     
-    # Look from closest to a few points beyond the lookahead
-    indices = []
-    start = closest_idx
-    
-    # Determine how many points to look ahead
+    # Determine geometric span from closest to lookahead waypoint
     if lookahead_idx >= closest_idx:
-        span = lookahead_idx - closest_idx + num_avg
+        geometric_span = lookahead_idx - closest_idx + num_avg
     else:
-        span = (N - closest_idx + lookahead_idx) + num_avg
+        geometric_span = (N - closest_idx + lookahead_idx) + num_avg
     
+    # Use the LARGER of geometric span and fixed velocity lookahead
+    # At high speeds (>6 m/s), extend the velocity lookahead even further
+    # to anticipate corners earlier and begin straight-line braking sooner
+    effective_vel_points = LOOKAHEAD_VELOCITY_POINTS
+    if len(v_targets) > 0:
+        local_speed = v_targets[closest_idx]
+        if local_speed > 6.0:
+            # Scale up lookahead: at 8 m/s → 1.5x base points
+            speed_scale = 1.0 + 0.25 * (local_speed - 6.0)
+            effective_vel_points = int(LOOKAHEAD_VELOCITY_POINTS * speed_scale)
+    span = max(geometric_span, effective_vel_points)
     span = min(span, N // 2)  # Don't look more than half the track ahead
     
-    for j in range(span):
-        indices.append((closest_idx + j) % N)
+    # Collect indices in the upcoming window
+    indices = [(closest_idx + j) % N for j in range(span)]
     
     if not indices:
         return v_targets[closest_idx]
     
-    # Use the minimum speed in the upcoming segment for safety
+    # Return the minimum speed in the entire upcoming window
     upcoming_speeds = v_targets[indices]
     return float(np.min(upcoming_speeds))
 
@@ -262,6 +288,7 @@ def main():
     total_distance = 0.0
     lap_start_time = time.time()
     start_completed = False      # Track if we've moved away from start
+    prev_cte = 0.0               # Previous cross-track error for CTE trend detection
     
     try:
         while not done:
@@ -279,7 +306,19 @@ def main():
             
             # ── Compute adaptive lookahead ──
             speed_for_lookahead = max(abs(current_vel), 1.0)
-            lookahead_dist = L_MIN + K_LOOKAHEAD * speed_for_lookahead
+            lookahead_dist = max(L_MIN, K_LOOKAHEAD * speed_for_lookahead)
+            
+            # Shrink lookahead in hairpin sections to prevent cutting across the apex
+            # Check curvature in a small window ahead of the closest waypoint
+            hairpin_zone = False
+            for k_offset in range(8):  # Check next 8 waypoints
+                check_idx = (closest_idx + k_offset) % N
+                if kappas[check_idx] > HAIRPIN_KAPPA:
+                    hairpin_zone = True
+                    break
+            
+            if hairpin_zone:
+                lookahead_dist = min(lookahead_dist, HAIRPIN_LOOKAHEAD)
             
             # ── Find lookahead target ──
             target_x, target_y, lookahead_idx = find_lookahead_target(
@@ -295,7 +334,45 @@ def main():
             # ── Get target speed from velocity profile ──
             target_speed = get_target_speed(closest_idx, lookahead_idx, v_targets)
             
-            # Smooth speed command to avoid abrupt changes
+            # ── Steering-angle speed attenuation ──
+            # When turning hard (|δ| > 15°), cap the speed to prevent understeer.
+            # The car cannot maintain full speed AND full steering simultaneously —
+            # lateral grip is finite, and excess speed causes the front to wash out.
+            abs_steering = abs(steering)
+            if abs_steering > STEER_ATTEN_THRESHOLD:
+                # Linear attenuation: 0% at threshold, STEER_SPEED_ATTEN at max lock
+                atten_ratio = (abs_steering - STEER_ATTEN_THRESHOLD) / (
+                    MAX_STEERING - STEER_ATTEN_THRESHOLD
+                )
+                atten_ratio = min(atten_ratio, 1.0)
+                speed_scale = 1.0 - STEER_SPEED_ATTEN * atten_ratio
+                target_speed *= speed_scale
+            
+            # ── Cross-track error speed attenuation ──
+            # If CTE is increasing while we're accelerating out of a corner,
+            # the car is drifting away from the raceline. Hold/cap the speed
+            # until the controller re-aligns with the trajectory.
+            cross_track_now = math.sqrt(
+                (pose_x - waypoints[closest_idx, 0])**2 +
+                (pose_y - waypoints[closest_idx, 1])**2
+            )
+            cte_increasing = cross_track_now > prev_cte + 0.01  # rising CTE
+            is_accelerating = target_speed > current_speed_cmd   # trying to speed up
+            
+            if cte_increasing and is_accelerating and cross_track_now > CTE_HOLD_THRESHOLD:
+                # Cap the target speed — don't accelerate while drifting off-line
+                target_speed = min(target_speed, current_speed_cmd * CTE_SPEED_CAP_FACTOR)
+            
+            # ── Turn 15 (Stavelot) Exit Steering Attenuation ──
+            # Specifically cap velocity if steering angle is still active during 
+            # corner exit acceleration to prevent washing out onto the outer wall.
+            if 730 <= closest_idx <= 770 and is_accelerating and abs_steering > 0.1:
+                # Keep target speed tied closely to current speed (stop accelerating)
+                target_speed = min(target_speed, current_speed_cmd * 0.95)
+            
+            prev_cte = cross_track_now
+            
+            # Smooth speed command — reduced smoothing for faster braking response
             current_speed_cmd = (SPEED_SMOOTHING * current_speed_cmd + 
                                 (1.0 - SPEED_SMOOTHING) * target_speed)
             

@@ -31,12 +31,21 @@ from scipy.ndimage import uniform_filter1d
 # =====================================================================
 MU = 1.0489            # Tire-road friction coefficient
 G = 9.81               # Gravitational acceleration [m/s²]
-CAR_SAFETY_MARGIN = 0.30  # Half car width + clearance [m] (vehicle is ~0.30m wide)
+CAR_SAFETY_MARGIN = 0.50  # Half car width + clearance [m] (global OSQP boundary margin)
+SCURVE_SAFETY_MARGIN = 0.60  # Extra margin for S-curve / Raidillon sections [m]
+SCURVE_SPREAD = 8           # Spread S-curve margin to ± this many waypoints around sign-flips
 V_MAX = 8.0            # Maximum allowed speed [m/s] (conservative for safety)
 V_MIN = 1.5            # Minimum speed — never slower than this [m/s]
 A_MAX_ACCEL = 7.0      # Maximum longitudinal acceleration [m/s²]
-A_MAX_BRAKE = 9.0      # Maximum braking deceleration [m/s²]
+A_MAX_BRAKE = 12.0     # Maximum braking deceleration [m/s²] (aggressive for early braking)
+BRAKE_ANTICIPATION_POINTS = 18  # Look-ahead shift for braking zones [waypoints] (~9 m, aggressive pre-corner braking)
+EXIT_SMOOTH_WINDOW = 9  # Smoothing window for acceleration zone exit [waypoints]
+KAPPA_MAX_THRESHOLD = 0.35  # Curvature above which acceleration is heavily restricted [1/m]
 BOUNDARY_SMOOTH_WINDOW = 7  # Window size for smoothing noisy wall distances
+MIN_WALL_CLEARANCE = 0.45  # Absolute minimum Euclidean distance to any wall point [m]
+HAIRPIN_KAPPA_THRESHOLD = 0.35  # Curvature above which a section is classified as hairpin [1/m]
+V_HAIRPIN_MAX = 3.0        # Hard speed cap for hairpin sections [m/s]
+HAIRPIN_BRAKE_EXTRA = 20   # Extra braking anticipation before hairpin entry [waypoints] (~10 m)
 
 
 def compute_normals(x, y):
@@ -71,6 +80,130 @@ def smooth_boundaries(w_right, w_left, window=BOUNDARY_SMOOTH_WINDOW):
     w_right_smooth = uniform_filter1d(w_right, size=window, mode='wrap')
     w_left_smooth = uniform_filter1d(w_left, size=window, mode='wrap')
     return w_right_smooth, w_left_smooth
+
+
+def enforce_wall_clearance(x_opt, y_opt, x_ref, y_ref, nx, ny, w_right, w_left,
+                           alpha_opt, min_clearance_arr, max_iter=5):
+    """
+    Post-OSQP Euclidean wall distance enforcement (HARD CONSTRAINT).
+    
+    The OSQP solver only enforces per-index normal-direction bounds:
+        -(w_right_i - margin) ≤ α_i ≤ (w_left_i - margin)
+    
+    This does NOT guarantee Euclidean distance safety when the wall has
+    local protrusions/bumps, because a smooth QP arc can cut across a
+    bump at index j while only being constrained at its own index i.
+    
+    This function enforces the TRUE geometric constraint:
+        min_dist(P_i, ALL_WALL_POINTS) ≥ min_clearance_arr[i]
+    
+    by iteratively shifting violating points along their local track normal
+    toward the centerline.
+    """
+    N = len(x_opt)
+    
+    # Compute wall point clouds from reference line + boundary widths
+    x_wall_R = x_ref - w_right * nx  # Right wall points
+    y_wall_R = y_ref - w_right * ny
+    x_wall_L = x_ref + w_left * nx   # Left wall points
+    y_wall_L = y_ref + w_left * ny
+    
+    alpha_fixed = alpha_opt.copy()
+    x_fixed = x_opt.copy()
+    y_fixed = y_opt.copy()
+    
+    # Measure initial clearances
+    init_min_R = float('inf')
+    init_min_L = float('inf')
+    for i in range(N):
+        dR = np.min(np.hypot(x_wall_R - x_fixed[i], y_wall_R - y_fixed[i]))
+        dL = np.min(np.hypot(x_wall_L - x_fixed[i], y_wall_L - y_fixed[i]))
+        init_min_R = min(init_min_R, dR)
+        init_min_L = min(init_min_L, dL)
+    
+    total_violations = 0
+    
+    for iteration in range(max_iter):
+        violations = 0
+        
+        for i in range(N):
+            dR = np.hypot(x_wall_R - x_fixed[i], y_wall_R - y_fixed[i])
+            dL = np.hypot(x_wall_L - x_fixed[i], y_wall_L - y_fixed[i])
+            min_dR = dR.min()
+            min_dL = dL.min()
+            min_clearance = min_clearance_arr[i]
+            
+            shift = 0.0
+            
+            if min_dR < min_clearance:
+                # Too close to right wall → shift in +normal direction (toward left/center)
+                deficit = min_clearance - min_dR
+                shift += deficit * 1.5  # 1.5x overshoot for safety
+                violations += 1
+            
+            if min_dL < min_clearance:
+                # Too close to left wall → shift in -normal direction (toward right/center)
+                deficit = min_clearance - min_dL
+                shift -= deficit * 1.5
+                violations += 1
+            
+            if shift != 0.0:
+                alpha_fixed[i] += shift
+                # Clamp within feasible track bounds
+                alpha_max = w_left[i] - min_clearance
+                alpha_min = -(w_right[i] - min_clearance)
+                alpha_fixed[i] = np.clip(alpha_fixed[i], alpha_min, alpha_max)
+                x_fixed[i] = x_ref[i] + alpha_fixed[i] * nx[i]
+                y_fixed[i] = y_ref[i] + alpha_fixed[i] * ny[i]
+        
+        if iteration == 0:
+            total_violations = violations
+        
+        if violations == 0:
+            break
+    
+    # Light smoothing pass to prevent sharp kinks from aggressive clamping.
+    # High center weight (0.7) preserves safety shifts while smoothing transitions.
+    alpha_smooth = alpha_fixed.copy()
+    for i in range(N):
+        prev = (i - 1) % N
+        nxt = (i + 1) % N
+        alpha_smooth[i] = 0.7 * alpha_fixed[i] + 0.15 * alpha_fixed[prev] + 0.15 * alpha_fixed[nxt]
+    
+    # Recompute positions from smoothed alpha
+    x_final = x_ref + alpha_smooth * nx
+    y_final = y_ref + alpha_smooth * ny
+    
+    # Final verification pass — clamp any smoothing-induced violations
+    for i in range(N):
+        min_clearance = min_clearance_arr[i]
+        dR = np.min(np.hypot(x_wall_R - x_final[i], y_wall_R - y_final[i]))
+        dL = np.min(np.hypot(x_wall_L - x_final[i], y_wall_L - y_final[i]))
+        
+        if dR < min_clearance or dL < min_clearance:
+            shift = 0.0
+            if dR < min_clearance:
+                shift += (min_clearance - dR) * 1.5
+            if dL < min_clearance:
+                shift -= (min_clearance - dL) * 1.5
+            alpha_smooth[i] += shift
+            alpha_max = w_left[i] - min_clearance
+            alpha_min = -(w_right[i] - min_clearance)
+            alpha_smooth[i] = np.clip(alpha_smooth[i], alpha_min, alpha_max)
+            x_final[i] = x_ref[i] + alpha_smooth[i] * nx[i]
+            y_final[i] = y_ref[i] + alpha_smooth[i] * ny[i]
+    
+    # Measure final clearances
+    final_min_R = float('inf')
+    final_min_L = float('inf')
+    for i in range(N):
+        dR = np.min(np.hypot(x_wall_R - x_final[i], y_wall_R - y_final[i]))
+        dL = np.min(np.hypot(x_wall_L - x_final[i], y_wall_L - y_final[i]))
+        final_min_R = min(final_min_R, dR)
+        final_min_L = min(final_min_L, dL)
+    
+    return (x_final, y_final, alpha_smooth, total_violations,
+            init_min_R, init_min_L, final_min_R, final_min_L)
 
 
 def close_track_loop(x, y, w_right, w_left, target_spacing=0.5):
@@ -291,8 +424,8 @@ def compute_curvature_from_spline(x, y):
     
     kappa = numerator / denominator
     
-    # Smooth curvature to remove point-wise spikes from discrete sampling
-    kappa = uniform_filter1d(kappa, size=5, mode='wrap')
+    # Smooth curvature — small window (3) preserves micro-kinks for velocity profiler
+    kappa = uniform_filter1d(kappa, size=3, mode='wrap')
     
     # Also return arc-length distances between consecutive points
     ds = np.diff(t)
@@ -320,7 +453,12 @@ def compute_velocity_profile(kappa, ds):
     v_corner = np.sqrt(MU * G / kappa_safe)
     v_corner = np.clip(v_corner, V_MIN, V_MAX)
     
-    # ── Step 2: Forward pass (acceleration limited) ──
+    # ── Step 2: Forward pass (acceleration limited + curvature-gated) ──
+    # Key fix: Scale max longitudinal acceleration by (1 - κ/κ_threshold).
+    # This prevents the car from applying full throttle while the trajectory
+    # curvature is still high (i.e., while the steering hasn't unwound yet).
+    # Without this, the combined lateral + longitudinal force exceeds the
+    # friction circle and the car understeers off the track at corner exit.
     v_forward = np.copy(v_corner)
     for i in range(1, N):
         # Available longitudinal acceleration after reserving lateral grip
@@ -328,6 +466,14 @@ def compute_velocity_profile(kappa, ds):
         a_total_sq = (MU * G)**2
         a_x_sq = max(a_total_sq - a_lat**2, 0.0)
         a_x = min(np.sqrt(a_x_sq), A_MAX_ACCEL)
+        
+        # Curvature-dependent acceleration delay:
+        # Full throttle only when κ ≈ 0 (straight); near-zero throttle at κ_max
+        kappa_scale = max(0.1, 1.0 - kappa_safe[i] / KAPPA_MAX_THRESHOLD)
+        if 730 <= i <= 770:  # Turn 15 (Stavelot) exit
+            # Delay acceleration aggressively while curvature unwinds
+            kappa_scale = max(0.02, 1.0 - kappa_safe[i] / (KAPPA_MAX_THRESHOLD * 0.4))
+        a_x *= kappa_scale
         
         # Kinematic equation: v² = v₀² + 2·a·Δs
         v_next = np.sqrt(v_forward[i-1]**2 + 2.0 * a_x * ds[i-1])
@@ -341,6 +487,13 @@ def compute_velocity_profile(kappa, ds):
             a_total_sq = (MU * G)**2
             a_x_sq = max(a_total_sq - a_lat**2, 0.0)
             a_x = min(np.sqrt(a_x_sq), A_MAX_ACCEL)
+            
+            # Same curvature gating in the wrapping pass
+            kappa_scale = max(0.1, 1.0 - kappa_safe[i] / KAPPA_MAX_THRESHOLD)
+            if 730 <= i <= 770:
+                kappa_scale = max(0.02, 1.0 - kappa_safe[i] / (KAPPA_MAX_THRESHOLD * 0.4))
+            a_x *= kappa_scale
+            
             v_next = np.sqrt(v_forward[prev]**2 + 2.0 * a_x * ds[prev])
             v_forward[i] = min(v_forward[i], v_next, v_corner[i])
     
@@ -369,6 +522,83 @@ def compute_velocity_profile(kappa, ds):
     
     # ── Step 4: Combined profile ──
     v_profile = np.minimum(np.minimum(v_forward, v_backward), v_corner)
+    v_profile = np.clip(v_profile, V_MIN, V_MAX)
+    
+    # ── Step 5: Brake anticipation shift ──
+    # Look ahead by BRAKE_ANTICIPATION_POINTS and take the minimum speed.
+    # This pulls braking zones backward so the car brakes on the straight
+    # BEFORE the corner, not inside it.
+    v_anticipated = np.copy(v_profile)
+    for i in range(N):
+        min_v = v_profile[i]
+        for j in range(1, BRAKE_ANTICIPATION_POINTS + 1):
+            future_idx = (i + j) % N
+            if v_profile[future_idx] < min_v:
+                min_v = v_profile[future_idx]
+        v_anticipated[i] = min_v
+    v_profile = v_anticipated
+    
+    # ── Step 6: Exit acceleration smoothing ──
+    # In acceleration zones (v rising), limit the speed increase rate
+    # based on local curvature. High curvature → slower ramp-up to prevent
+    # torque dumping at apex exit.
+    # IMPORTANT: This operates sequentially on v_smoothed (not v_profile)
+    # so each point's limit cascades forward, preventing step-function jumps.
+    v_smoothed = np.copy(v_profile)
+    for i in range(1, N):
+        prev = (i - 1) % N
+        if v_smoothed[i] > v_smoothed[prev]:
+            # Curvature-proportional damping: higher κ → stronger smoothing
+            kappa_local = kappa_safe[i]
+            # Damping factor: 1.0 at κ=0 (full accel), 0.15 at κ≥0.35 (very heavy damping)
+            damp = max(0.15, 1.0 - 2.4 * kappa_local)
+            max_increase = (v_smoothed[i] - v_smoothed[prev]) * damp
+            v_smoothed[i] = v_smoothed[prev] + max_increase
+    v_profile = v_smoothed
+    
+    # Second sequential pass to catch wrapping artifacts
+    for i in range(1, N):
+        prev = (i - 1) % N
+        if v_profile[i] > v_profile[prev]:
+            kappa_local = kappa_safe[i]
+            damp = max(0.15, 1.0 - 2.4 * kappa_local)
+            max_increase = (v_profile[i] - v_profile[prev]) * damp
+            v_profile[i] = v_profile[prev] + max_increase
+    
+    # Final smooth pass to remove jagged transitions
+    v_profile = uniform_filter1d(v_profile, size=EXIT_SMOOTH_WINDOW, mode='wrap')
+    v_profile = np.clip(v_profile, V_MIN, V_MAX)
+    
+    # ── Step 7: Hairpin speed cap ──
+    # Detect hairpin sections (κ > threshold) and enforce hard speed cap.
+    # Also extend braking zone upstream so deceleration completes on the straight
+    # BEFORE the car starts turning the wheel into the hairpin.
+    hairpin_mask = kappa_safe > HAIRPIN_KAPPA_THRESHOLD
+    
+    # Expand the hairpin zone: include approach and exit waypoints
+    hairpin_expanded = hairpin_mask.copy()
+    for i in range(N):
+        if hairpin_mask[i]:
+            # Expand ±5 waypoints around hairpin points for the speed cap zone
+            for offset in range(-5, 6):
+                hairpin_expanded[(i + offset) % N] = True
+    
+    # Apply hard cap at hairpin points
+    v_profile[hairpin_expanded] = np.minimum(v_profile[hairpin_expanded], V_HAIRPIN_MAX)
+    
+    # Extended braking anticipation before each hairpin entry:
+    # Scan backward from each hairpin entry to pull braking further up the straight
+    for i in range(N):
+        if hairpin_expanded[i] and not hairpin_expanded[(i - 1) % N]:
+            # This is a hairpin entry point — pull braking backward
+            entry_speed = v_profile[i]
+            for j in range(1, HAIRPIN_BRAKE_EXTRA + 1):
+                upstream_idx = (i - j) % N
+                # Braking-limited speed: v² = v_entry² + 2·a_brake·Δs_total
+                ds_total = sum(ds[(i - k) % N] for k in range(1, j + 1))
+                v_brake = np.sqrt(entry_speed**2 + 2.0 * A_MAX_BRAKE * ds_total)
+                v_profile[upstream_idx] = min(v_profile[upstream_idx], v_brake)
+    
     v_profile = np.clip(v_profile, V_MIN, V_MAX)
     
     return v_profile
@@ -430,8 +660,43 @@ def main():
     
     # Constraint matrix: simple bounds on α
     A = sparse.eye(N, format='csc')
-    lower = -w_right + CAR_SAFETY_MARGIN
-    upper = w_left - CAR_SAFETY_MARGIN
+    
+    # ── Per-point safety margin: global + extra for S-curves ──
+    # Detect S-curve sections by looking for curvature sign-flips.
+    # At S-bends (like Eau Rouge → Raidillon), the solver wants to saturate
+    # α against the outer wall for maximum radius. Extra margin prevents this.
+    margin_per_point = np.full(N, CAR_SAFETY_MARGIN)
+    
+    # Compute approximate curvature sign from reference path geometry
+    dx = np.gradient(x_ref)
+    dy = np.gradient(y_ref)
+    ddx = np.gradient(dx)
+    ddy = np.gradient(dy)
+    cross = dx * ddy - dy * ddx  # Signed curvature proxy
+    
+    # Find curvature sign-flip locations (S-bends)
+    sign_cross = np.sign(cross)
+    sign_flips = np.where(np.diff(sign_cross) != 0)[0]
+    n_scurve_points = 0
+    
+    for flip_idx in sign_flips:
+        # Only flag flips where the curvature magnitude is significant
+        local_kappa = np.abs(cross[flip_idx]) / (np.hypot(dx[flip_idx], dy[flip_idx])**3 + 1e-10)
+        if local_kappa > 0.05:  # Non-trivial curvature near the flip
+            for offset in range(-SCURVE_SPREAD, SCURVE_SPREAD + 1):
+                idx = (flip_idx + offset) % N
+                margin_per_point[idx] = max(margin_per_point[idx], SCURVE_SAFETY_MARGIN)
+    
+    n_scurve_points = np.sum(margin_per_point > CAR_SAFETY_MARGIN)
+    print(f"  → S-curve points detected: {n_scurve_points} (margin boosted to {SCURVE_SAFETY_MARGIN} m)")
+    
+    # Override for Turn 15 (Stavelot)
+    T15_START = 730
+    T15_END = 770
+    margin_per_point[T15_START:T15_END] = np.maximum(margin_per_point[T15_START:T15_END], 0.50)
+    
+    lower = -w_right + margin_per_point
+    upper = w_left - margin_per_point
     
     # Ensure feasibility: lower must be < upper everywhere
     infeasible_count = np.sum(lower >= upper)
@@ -472,6 +737,23 @@ def main():
     print("\n[5/7] Computing optimized path coordinates...")
     x_opt = x_ref + alpha_opt * nx
     y_opt = y_ref + alpha_opt * ny
+    
+    # ── Post-OSQP: Pointwise Euclidean wall distance enforcement ──
+    print("\n  ── Enforcing pointwise Euclidean wall clearance...")
+    clearance_per_point = np.full(N, MIN_WALL_CLEARANCE)
+    clearance_per_point[T15_START:T15_END] = np.maximum(clearance_per_point[T15_START:T15_END], 0.50)
+
+    (x_opt, y_opt, alpha_opt, n_violations,
+     init_R, init_L, final_R, final_L) = enforce_wall_clearance(
+        x_opt, y_opt, x_ref, y_ref, nx, ny, w_right, w_left, alpha_opt, min_clearance_arr=clearance_per_point
+    )
+    print(f"  → Pre-clamp min clearance:  right={init_R:.3f} m, left={init_L:.3f} m")
+    print(f"  → Violations found: {n_violations} points closer than {MIN_WALL_CLEARANCE} m")
+    print(f"  → Post-clamp min clearance: right={final_R:.3f} m, left={final_L:.3f} m")
+    if final_R >= MIN_WALL_CLEARANCE and final_L >= MIN_WALL_CLEARANCE:
+        print(f"  ✓ All points satisfy {MIN_WALL_CLEARANCE} m minimum wall distance")
+    else:
+        print(f"  ⚠ Some points still below threshold (track may be too narrow locally)")
     
     # Ensure the path forms a proper closed loop for spline fitting
     # by making the last point identical to the first
