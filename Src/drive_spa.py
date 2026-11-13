@@ -37,9 +37,33 @@ def main():
     listener = keyboard.Listener(on_press=on_press, on_release=on_release)
     listener.start()
 
-    # Eğer harita bulunamadı hatası alırsan "Map/Spa_map" veya "Src/Map/Spa_map" olarak düzelt
+    # Load initial spawn pose from optimal_raceline.csv (Row 0) if available
+    raceline_csv = "Src/Map/optimal_raceline.csv"
+    if not os.path.exists(raceline_csv):
+        raceline_csv = "Src/Map/spa_track.csv"
+    
+    if os.path.exists(raceline_csv):
+        pts = []
+        with open(raceline_csv, 'r') as f:
+            reader = csv.reader(f)
+            header = next(reader)
+            for row in reader:
+                if row:
+                    pts.append([float(row[0]), float(row[1])])
+                if len(pts) >= 5:
+                    break
+        pts = np.array(pts)
+        x0, y0 = pts[0, 0], pts[0, 1]
+        # Average heading of first 3-5 waypoints
+        dx = np.mean(pts[1:, 0] - pts[:-1, 0])
+        dy = np.mean(pts[1:, 1] - pts[:-1, 1])
+        theta0 = math.atan2(dy, dx)
+        print(f"Loaded initial pose from {raceline_csv}: ({x0:.2f}, {y0:.2f}), θ0={math.degrees(theta0):.1f}°")
+    else:
+        x0, y0, theta0 = 0.0, 0.0, math.pi
+
     env = gym.make('f110_gym:f110-v0', map="Src/Map/Spa_map", map_ext=".png", num_agents=1)
-    initial_pose = np.array([[0.0, 0.0, math.pi]]) 
+    initial_pose = np.array([[x0, y0, theta0]]) 
     
     obs, step_reward, done, info = env.reset(initial_pose)
     env.render()

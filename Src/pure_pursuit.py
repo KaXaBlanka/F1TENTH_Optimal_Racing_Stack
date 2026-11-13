@@ -1,27 +1,10 @@
 """
-F1TENTH Adaptive Pure Pursuit Controller with Velocity Profile Tracking
-=======================================================================
+F1TENTH Track-Agnostic Adaptive Pure Pursuit Controller
+========================================================
 
-Improvements over the original controller:
-1. Speed-adaptive lookahead: l_d = l_min + K_v · v
-   - Low speed → short lookahead (tight tracking)
-   - High speed → long lookahead (stable, smooth steering)
-
-2. Velocity profile integration:
-   - Reads v_target from optimal_raceline.csv at each waypoint
-   - Commands variable speed matching the friction-limited profile
-
-3. Waypoint wrap-around fix:
-   - Uses modular arithmetic for circular track indexing
-   - Eliminates the deadlock bug at track closure
-
-4. Local window search:
-   - Maintains a progress index and searches ±SEARCH_WINDOW
-   - O(1) amortized instead of O(N)
-
-5. Interpolated lookahead target:
-   - Linearly interpolates between waypoints for smoother steering
-   - Prevents discrete jumps in steering command
+Generic controller — no hard-coded waypoint indices.
+Curvature-aware lookahead, friction-based speed cap, signed CTE,
+mini crash/run logger, argparse CLI.
 
 Author: Tuğrul Kalaycıoğlu — F1TENTH Capstone Project
 """
@@ -32,264 +15,357 @@ import time
 import math
 import csv
 import os
+import argparse
+import collections
+import datetime
 
 # =====================================================================
 # CONTROLLER PARAMETERS
 # =====================================================================
 WHEELBASE = 0.33          # F1TENTH axle distance [m]
 
-# Adaptive lookahead: l_d = L_MIN + K_LOOKAHEAD * v
-L_MIN = 0.6              # Minimum lookahead distance [m] (tight corners, raised for stability)
-K_LOOKAHEAD = 0.45        # Lookahead time horizon [s] — l_d grows with speed (raised to prevent high-speed oscillations)
-HAIRPIN_LOOKAHEAD = 0.45  # Reduced lookahead for hairpin sections [m]
-HAIRPIN_KAPPA = 0.4       # Curvature threshold for hairpin lookahead reduction [1/m]
+# Adaptive lookahead: ld_base = clip(L_MIN + K_LOOKAHEAD*v, L_MIN, LD_MAX)
+L_MIN = 0.6              # Minimum lookahead distance [m]
+K_LOOKAHEAD = 0.45        # Lookahead time horizon [s]
+LD_MAX = 4.0              # Maximum lookahead distance [m]
+LD_FLOOR = 0.8            # Hard floor on lookahead [m] (prevents steering saturation)
+KAPPA_LD_GAIN = 1.5       # Curvature lookahead attenuation gain
+LD_RATE = 0.02            # Max lookahead change per step [m] (smooth transitions)
 
 # Steering limits
 MAX_STEERING = 0.4189     # Maximum steering angle [rad] (~24°)
 
 # Waypoint tracking
-SEARCH_WINDOW = 40        # Local search window (±points around last known index)
+SEARCH_WINDOW = 40        # Local search window (forward-biased: -8 to +SEARCH_WINDOW)
 
 # Speed control
 SPEED_SMOOTHING = 0.3     # Exponential smoothing factor for speed commands (0–1)
-                          # Reduced from 0.7 for faster braking response
+V_CMD_FLOOR = 3.5         # Default minimum commanded speed [m/s]
+V_STALL = 1.5             # Never let friction cap go below this [m/s]
+STOP_VEL_THRESHOLD = 0.20 # Near-zero speed detection [m/s]
 
 # Velocity lookahead (speed anticipation)
-LOOKAHEAD_VELOCITY_DISTANCE = 8.0  # Look ahead this far [m] for upcoming slow zones (increased for high-speed braking)
-LOOKAHEAD_VELOCITY_POINTS = 16     # ~8.0m / 0.5m waypoint spacing = 16 waypoints
+LOOKAHEAD_VELOCITY_DISTANCE = 8.0  # Look ahead this far [m] for upcoming slow zones
+LOOKAHEAD_VELOCITY_POINTS = 16     # ~8.0m / 0.5m waypoint spacing
 
 # Steering-angle speed attenuation
-STEER_ATTEN_THRESHOLD = 0.262  # 15° in radians — attenuation kicks in above this
-STEER_SPEED_ATTEN = 0.40       # Max speed reduction fraction at full steering lock
+STEER_ATTEN_THRESHOLD = 0.262  # 15° — attenuation kicks in above this [rad]
+STEER_SPEED_ATTEN = 0.40       # Max speed reduction fraction at full lock
+
+# Generic steering-load throttle hold (replaces T5/T9/T15 blocks)
+STEER_HOLD = 0.17         # Hold throttle when |delta| > this while accelerating [rad]
 
 # Cross-track error (CTE) speed attenuation
 CTE_HOLD_THRESHOLD = 0.15   # CTE increase [m] that triggers speed hold
 CTE_SPEED_CAP_FACTOR = 0.85 # Cap target speed to this fraction when CTE is growing
 
+# Friction-based speed cap
+FRIC_SAFETY = 0.8          # Fraction of mu*g circle used for speed cap
+FRIC_PREVIEW = 5.0         # Look-ahead distance for friction cap [m]
 
+# Launch ramp
+A_LAUNCH = 3.0             # Launch acceleration limit [m/s²]
+DT = 0.01                  # Simulation timestep [s]
+
+
+# =====================================================================
+# HELPER: precompute cumulative arc-length per waypoint
+# =====================================================================
+def _precompute_ds(waypoints):
+    """Return per-segment lengths ds[i] = |wp[i+1] - wp[i]| (wraps)."""
+    N = len(waypoints)
+    ds = np.empty(N)
+    for i in range(N):
+        j = (i + 1) % N
+        ds[i] = math.hypot(waypoints[j, 0] - waypoints[i, 0],
+                           waypoints[j, 1] - waypoints[i, 1])
+    return ds
+
+
+# =====================================================================
+# HELPER: max |kappa| within the next dist_m meters from idx
+# =====================================================================
+def max_kappa_ahead(idx, dist_m, kappas, ds_arr):
+    """Max |kappa| over waypoints spanning the next *dist_m* meters."""
+    N = len(kappas)
+    accum = 0.0
+    kmax = abs(kappas[idx])
+    j = idx
+    while accum < dist_m:
+        accum += ds_arr[j % N]
+        j += 1
+        kmax = max(kmax, abs(kappas[j % N]))
+        if j - idx >= N:
+            break
+    return kmax
+
+
+# =====================================================================
+# SIGNED CTE (perpendicular distance; left-positive)
+# =====================================================================
+def signed_cte(px, py, waypoints, idx):
+    """
+    Perpendicular distance to the nearer of segments (idx-1,idx) and (idx,idx+1).
+    Sign convention: left of travel direction → positive.
+    """
+    N = len(waypoints)
+
+    def _seg_cte(i0, i1):
+        ax, ay = waypoints[i0]
+        bx, by = waypoints[i1]
+        dx, dy = bx - ax, by - ay
+        seg_len_sq = dx * dx + dy * dy
+        if seg_len_sq < 1e-12:
+            return math.hypot(px - ax, py - ay), 0.0
+        t = max(0.0, min(1.0, ((px - ax) * dx + (py - ay) * dy) / seg_len_sq))
+        proj_x = ax + t * dx
+        proj_y = ay + t * dy
+        dist = math.hypot(px - proj_x, py - proj_y)
+        # Cross product sign: positive = left of A→B
+        cross = dx * (py - ay) - dy * (px - ax)
+        return dist, cross
+
+    d1, c1 = _seg_cte((idx - 1) % N, idx)
+    d2, c2 = _seg_cte(idx, (idx + 1) % N)
+    if d1 <= d2:
+        return math.copysign(d1, c1)
+    return math.copysign(d2, c2)
+
+
+# =====================================================================
+# LOAD RACELINE
+# =====================================================================
 def load_raceline(filename):
-    """
-    Load the optimized raceline with velocity profile.
-    Expected CSV columns: x_opt, y_opt, v_target, kappa
-    
-    Returns:
-        waypoints: np.array of shape (N, 2) — [x, y] positions
-        v_targets: np.array of shape (N,) — target speeds [m/s]
-        kappas:    np.array of shape (N,) — curvatures [1/m]
-    """
+    """Load CSV with columns: x_opt, y_opt, v_target, kappa."""
     if not os.path.exists(filename):
         print(f"CRITICAL ERROR: '{filename}' not found!")
         print("Run raceline_opt.py first to generate the optimized raceline.")
         return None, None, None
-    
-    waypoints = []
-    v_targets = []
-    kappas = []
-    
+
+    waypoints, v_targets, kappas = [], [], []
+
     with open(filename, 'r') as f:
         reader = csv.reader(f)
         header = next(reader)
-        
-        has_velocity = len(header) >= 3  # Check if v_target column exists
+        has_velocity = len(header) >= 3
         has_kappa = len(header) >= 4
-        
         for row in reader:
             if row:
                 waypoints.append([float(row[0]), float(row[1])])
                 v_targets.append(float(row[2]) if has_velocity else 3.0)
                 kappas.append(float(row[3]) if has_kappa else 0.0)
-    
+
     N = len(waypoints)
     print(f"✓ Loaded {N} waypoints from '{filename}'")
-    
     if has_velocity:
         v_arr = np.array(v_targets)
         print(f"  Speed range: {v_arr.min():.2f} – {v_arr.max():.2f} m/s")
         print(f"  Mean target speed: {v_arr.mean():.2f} m/s")
     else:
         print("  ⚠ No velocity profile found — using constant 3.0 m/s")
-    
+
     return np.array(waypoints), np.array(v_targets), np.array(kappas)
 
 
-def find_closest_waypoint(pose_x, pose_y, waypoints, last_idx, search_window=SEARCH_WINDOW):
-    """
-    Find the closest waypoint using a local search window around the last known index.
-    This avoids O(N) global search every timestep.
-    
-    The search wraps around using modular arithmetic for closed tracks.
-    """
+# =====================================================================
+# FIND CLOSEST WAYPOINT (forward-biased local search)
+# =====================================================================
+def find_closest_waypoint(pose_x, pose_y, waypoints, last_idx,
+                          search_window=SEARCH_WINDOW):
     N = len(waypoints)
     best_idx = last_idx
     best_dist = float('inf')
-    
-    for offset in range(-search_window, search_window + 1):
+    for offset in range(-8, search_window + 1):
         idx = (last_idx + offset) % N
         dx = waypoints[idx, 0] - pose_x
         dy = waypoints[idx, 1] - pose_y
-        dist = dx*dx + dy*dy  # Skip sqrt for comparison
+        dist = dx * dx + dy * dy
         if dist < best_dist:
             best_dist = dist
             best_idx = idx
-    
     return best_idx
 
 
-def find_lookahead_target(pose_x, pose_y, waypoints, closest_idx, lookahead_dist):
-    """
-    Find the lookahead target point by scanning forward from closest_idx
-    until a waypoint exceeds the lookahead distance.
-    
-    Returns the interpolated (x, y) target and the waypoint index for speed lookup.
-    Uses modular arithmetic for proper wrap-around on closed tracks.
-    """
+# =====================================================================
+# FIND LOOKAHEAD TARGET (interpolated)
+# =====================================================================
+def find_lookahead_target(pose_x, pose_y, waypoints, closest_idx,
+                          lookahead_dist):
     N = len(waypoints)
-    
     for j in range(1, N):
         idx = (closest_idx + j) % N
         dx = waypoints[idx, 0] - pose_x
         dy = waypoints[idx, 1] - pose_y
-        dist = math.sqrt(dx*dx + dy*dy)
-        
+        dist = math.sqrt(dx * dx + dy * dy)
         if dist >= lookahead_dist:
-            # Interpolate between this point and the previous one
             prev_idx = (closest_idx + j - 1) % N
             prev_dx = waypoints[prev_idx, 0] - pose_x
             prev_dy = waypoints[prev_idx, 1] - pose_y
-            prev_dist = math.sqrt(prev_dx*prev_dx + prev_dy*prev_dy)
-            
-            # Linear interpolation factor
+            prev_dist = math.sqrt(prev_dx * prev_dx + prev_dy * prev_dy)
             if dist - prev_dist > 1e-6:
                 t = (lookahead_dist - prev_dist) / (dist - prev_dist)
             else:
                 t = 0.5
             t = max(0.0, min(1.0, t))
-            
             target_x = waypoints[prev_idx, 0] + t * (waypoints[idx, 0] - waypoints[prev_idx, 0])
             target_y = waypoints[prev_idx, 1] + t * (waypoints[idx, 1] - waypoints[prev_idx, 1])
-            
             return target_x, target_y, idx
-    
-    # Fallback: if no point exceeds lookahead (shouldn't happen), use a point ahead
     fallback_idx = (closest_idx + 5) % N
     return waypoints[fallback_idx, 0], waypoints[fallback_idx, 1], fallback_idx
 
 
+# =====================================================================
+# GET TARGET SPEED (velocity lookahead)
+# =====================================================================
 def get_target_speed(closest_idx, lookahead_idx, v_targets, num_avg=5):
-    """
-    Compute the target speed using an extended velocity lookahead window.
-    
-    Instead of reading the target speed at the current position, we scan
-    ahead by max(geometric_lookahead_span, LOOKAHEAD_VELOCITY_POINTS) and
-    return the MINIMUM speed in that window. This forces the controller
-    to begin straight-line braking BEFORE arriving at the slow zone.
-    
-    The velocity lookahead is independent of the steering lookahead distance:
-    - Steering lookahead (l_d) determines WHERE to aim (~3m at high speed)
-    - Velocity lookahead determines WHEN to brake (~5m ahead, always)
-    """
     N = len(v_targets)
-    
-    # Determine geometric span from closest to lookahead waypoint
     if lookahead_idx >= closest_idx:
         geometric_span = lookahead_idx - closest_idx + num_avg
     else:
         geometric_span = (N - closest_idx + lookahead_idx) + num_avg
-    
-    # Use the LARGER of geometric span and fixed velocity lookahead
-    # At high speeds (>6 m/s), extend the velocity lookahead even further
-    # to anticipate corners earlier and begin straight-line braking sooner
+
     effective_vel_points = LOOKAHEAD_VELOCITY_POINTS
-    if len(v_targets) > 0:
-        local_speed = v_targets[closest_idx]
-        if local_speed > 6.0:
-            # Scale up lookahead: at 8 m/s → 1.5x base points
-            speed_scale = 1.0 + 0.25 * (local_speed - 6.0)
-            effective_vel_points = int(LOOKAHEAD_VELOCITY_POINTS * speed_scale)
+    local_speed = v_targets[closest_idx]
+    if local_speed > 6.0:
+        speed_scale = 1.0 + 0.25 * (local_speed - 6.0)
+        effective_vel_points = int(LOOKAHEAD_VELOCITY_POINTS * speed_scale)
     span = max(geometric_span, effective_vel_points)
-    span = min(span, N // 2)  # Don't look more than half the track ahead
-    
-    # Collect indices in the upcoming window
+    span = min(span, N // 2)
+
     indices = [(closest_idx + j) % N for j in range(span)]
-    
     if not indices:
         return v_targets[closest_idx]
-    
-    # Return the minimum speed in the entire upcoming window
-    upcoming_speeds = v_targets[indices]
-    return float(np.min(upcoming_speeds))
+    return float(np.min(v_targets[indices]))
 
 
-def pure_pursuit_steering(pose_x, pose_y, pose_theta, target_x, target_y, lookahead_dist):
-    """
-    Compute the Pure Pursuit steering angle.
-    
-    δ = arctan(2·L·sin(α) / l_d)
-    
-    Where:
-        L = wheelbase
-        α = heading error to target
-        l_d = lookahead distance
-    """
+# =====================================================================
+# PURE PURSUIT STEERING
+# =====================================================================
+def pure_pursuit_steering(pose_x, pose_y, pose_theta, target_x, target_y,
+                          lookahead_dist):
     dx = target_x - pose_x
     dy = target_y - pose_y
     target_angle = math.atan2(dy, dx)
-    
-    # Heading error (normalized to [-π, π])
     alpha = target_angle - pose_theta
     alpha = (alpha + math.pi) % (2 * math.pi) - math.pi
-    
-    # Pure Pursuit law
     steering = math.atan2(2.0 * WHEELBASE * math.sin(alpha), lookahead_dist)
     steering = max(-MAX_STEERING, min(MAX_STEERING, steering))
-    
-    return steering
+    return steering, alpha
 
 
+# =====================================================================
+# MAIN
+# =====================================================================
 def main():
+    parser = argparse.ArgumentParser(description="F1TENTH Adaptive Pure Pursuit")
+    parser.add_argument("--speed-scale", type=float, default=0.6,
+                        help="Multiply v_target by this factor (default 0.6)")
+    parser.add_argument("--headless", action="store_true",
+                        help="Skip rendering and sleep (faster batch runs)")
+    parser.add_argument("--ref", type=str, default="Src/Map/optimal_raceline.csv",
+                        help="Path to raceline CSV")
+    parser.add_argument("--laps", type=int, default=1,
+                        help="Number of laps to complete before exiting")
+    parser.add_argument("--log-all", action="store_true",
+                        help="Write full run log to results/run_*.csv")
+    args = parser.parse_args()
+
+    SPEED_SCALE = args.speed_scale
+
     print("=" * 60)
-    print("F1TENTH Adaptive Pure Pursuit Racing Controller")
-    print("Track: Spa-Francorchamps")
+    print("F1TENTH Track-Agnostic Adaptive Pure Pursuit Controller")
+    print(f"  speed-scale={SPEED_SCALE}  headless={args.headless}  laps={args.laps}")
     print("=" * 60)
-    
+
     # ── Load raceline ──
-    csv_path = "Src/Map/optimal_raceline.csv"
-    waypoints, v_targets, kappas = load_raceline(csv_path)
-    
+    waypoints, v_targets, kappas = load_raceline(args.ref)
     if waypoints is None:
         return
-    
+
     N = len(waypoints)
-    
+    ds_arr = _precompute_ds(waypoints)
+
+    # ── Friction coefficient ──
+    mu = 1.0489  # default; overwritten if env exposes it
+
     # ── Initialize simulation environment ──
-    env = gym.make('f110_gym:f110-v0', map="Src/Map/Spa_map", map_ext=".png", num_agents=1)
-    
-    # Compute initial pose from first two waypoints
+    env = gym.make('f110_gym:f110-v0', map="Src/Map/Spa_map",
+                   map_ext=".png", num_agents=1)
+    try:
+        mu = env.params['mu']
+    except Exception:
+        pass
+    print(f"  Friction mu={mu:.4f}")
+
+    # ── Initial pose from first 3-5 waypoints ──
     start_x = waypoints[0, 0]
     start_y = waypoints[0, 1]
-    start_yaw = math.atan2(
-        waypoints[1, 1] - waypoints[0, 1],
-        waypoints[1, 0] - waypoints[0, 0]
-    )
+    n_pts_yaw = min(5, N)
+    dx_yaw = np.mean(waypoints[1:n_pts_yaw, 0] - waypoints[0:n_pts_yaw - 1, 0])
+    dy_yaw = np.mean(waypoints[1:n_pts_yaw, 1] - waypoints[0:n_pts_yaw - 1, 1])
+    start_yaw = math.atan2(dy_yaw, dx_yaw)
     initial_pose = np.array([[start_x, start_y, start_yaw]])
-    
+
     obs, step_reward, done, info = env.reset(initial_pose)
-    env.render()
-    
+    if not args.headless:
+        env.render()
+
     print(f"\n🏁 Autonomous racing started!")
     print(f"   Spawn: ({start_x:.2f}, {start_y:.2f}) heading {math.degrees(start_yaw):.1f}°")
     print(f"   Press Ctrl+C to stop\n")
-    
+
     # ── Control loop state ──
-    last_closest_idx = 0        # Track progress index
-    current_speed_cmd = v_targets[0]  # Smoothed speed command
+    last_closest_idx = 0
+    current_speed_cmd = 0.0
     step_count = 0
     max_speed_achieved = 0.0
-    total_distance = 0.0
-    lap_start_time = time.time()
-    start_completed = False      # Track if we've moved away from start
-    prev_cte = 0.0               # Previous cross-track error for CTE trend detection
-    
+    prev_cte_signed = 0.0
+    ld_prev = L_MIN  # smoothed lookahead state
+
+    # ── Lap detection (unwrapped progress) ──
+    unwrapped = 0
+    last_lap_idx = 0
+    laps_completed = 0
+
+    # ── Per-lap stats ──
+    lap_start_step = 0
+    lap_speeds = []
+    lap_ctes = []
+
+    # ── Mini logger ──
+    log_buffer = collections.deque(maxlen=500)
+
+    def _flush_log(tag):
+        """Write log_buffer to results/<tag>_YYYYMMDD_HHMMSS.csv."""
+        os.makedirs("results", exist_ok=True)
+        ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+        path = f"results/{tag}_{ts}.csv"
+        with open(path, "w", newline="") as f:
+            w = csv.writer(f)
+            w.writerow(["sim_t", "x", "y", "theta", "v", "v_cmd",
+                         "v_target", "delta", "alpha", "ld",
+                         "kappa_prev", "closest_idx", "lookahead_idx",
+                         "cte_signed"])
+            for row in log_buffer:
+                w.writerow(row)
+        return path
+
+    def _print_stop_diagnostics(reason, closest_idx, current_speed_cmd,
+                                current_vel, cte_s, collision_flag, pose_x,
+                                pose_y, steering, local_kappa, step_count):
+        print(f"\n🛑 STOP/TERMINAL: {reason}")
+        print(f"   Waypoint index : {closest_idx} / {N}")
+        print(f"   Target velocity: {v_targets[closest_idx]:.3f} m/s "
+              f"(cmd={current_speed_cmd:.3f}, measured={current_vel:.3f})")
+        print(f"   CTE (signed)   : {cte_s:.4f} m")
+        print(f"   Collision flag : {collision_flag}")
+        print(f"   Position       : ({pose_x:.2f}, {pose_y:.2f})")
+        print(f"   Steering       : {math.degrees(steering):+.1f}°")
+        print(f"   Local κ        : {local_kappa:.4f} 1/m")
+        print(f"   Step           : {step_count}")
+        crash_path = _flush_log("crash")
+        print(f"   Crash log      : {crash_path}")
+
     try:
         while not done:
             # ── Read vehicle state ──
@@ -297,139 +373,192 @@ def main():
             pose_y = obs['poses_y'][0]
             pose_theta = obs['poses_theta'][0]
             current_vel = obs['linear_vels_x'][0]
-            
-            # ── Find closest waypoint (local search) ──
+
+            # ── Closest waypoint ──
             closest_idx = find_closest_waypoint(
                 pose_x, pose_y, waypoints, last_closest_idx
             )
             last_closest_idx = closest_idx
-            
-            # ── Compute adaptive lookahead ──
-            speed_for_lookahead = max(abs(current_vel), 1.0)
-            lookahead_dist = max(L_MIN, K_LOOKAHEAD * speed_for_lookahead)
-            
-            # Shrink lookahead in hairpin sections to prevent cutting across the apex
-            # Check curvature in a small window ahead of the closest waypoint
-            hairpin_zone = False
-            for k_offset in range(8):  # Check next 8 waypoints
-                check_idx = (closest_idx + k_offset) % N
-                if kappas[check_idx] > HAIRPIN_KAPPA:
-                    hairpin_zone = True
-                    break
-            
-            if hairpin_zone:
-                lookahead_dist = min(lookahead_dist, HAIRPIN_LOOKAHEAD)
-            
-            # ── Find lookahead target ──
+
+            # ── Curvature preview ──
+            kappa_prev = max_kappa_ahead(closest_idx, 8.0, kappas, ds_arr)
+            local_kappa = abs(kappas[closest_idx])
+
+            # ── Curvature-aware smooth lookahead (TASK 3a) ──
+            speed_for_ld = max(abs(current_vel), 1.0)
+            ld_base = max(L_MIN, min(K_LOOKAHEAD * speed_for_ld, LD_MAX))
+            ld_target = max(LD_FLOOR,
+                            ld_base / (1.0 + KAPPA_LD_GAIN * kappa_prev))
+            ld_delta = max(-LD_RATE, min(LD_RATE, ld_target - ld_prev))
+            lookahead_dist = ld_prev + ld_delta
+            ld_prev = lookahead_dist
+
+            # ── Lookahead target ──
             target_x, target_y, lookahead_idx = find_lookahead_target(
                 pose_x, pose_y, waypoints, closest_idx, lookahead_dist
             )
-            
-            # ── Compute steering angle ──
-            steering = pure_pursuit_steering(
+
+            # ── Steering ──
+            steering, alpha = pure_pursuit_steering(
                 pose_x, pose_y, pose_theta,
                 target_x, target_y, lookahead_dist
             )
-            
-            # ── Get target speed from velocity profile ──
-            target_speed = get_target_speed(closest_idx, lookahead_idx, v_targets)
-            
+
+            # ── Target speed (with speed-scale) ──
+            target_speed = get_target_speed(
+                closest_idx, lookahead_idx, v_targets
+            ) * SPEED_SCALE
+
             # ── Steering-angle speed attenuation ──
-            # When turning hard (|δ| > 15°), cap the speed to prevent understeer.
-            # The car cannot maintain full speed AND full steering simultaneously —
-            # lateral grip is finite, and excess speed causes the front to wash out.
             abs_steering = abs(steering)
             if abs_steering > STEER_ATTEN_THRESHOLD:
-                # Linear attenuation: 0% at threshold, STEER_SPEED_ATTEN at max lock
-                atten_ratio = (abs_steering - STEER_ATTEN_THRESHOLD) / (
-                    MAX_STEERING - STEER_ATTEN_THRESHOLD
-                )
-                atten_ratio = min(atten_ratio, 1.0)
-                speed_scale = 1.0 - STEER_SPEED_ATTEN * atten_ratio
-                target_speed *= speed_scale
-            
-            # ── Cross-track error speed attenuation ──
-            # If CTE is increasing while we're accelerating out of a corner,
-            # the car is drifting away from the raceline. Hold/cap the speed
-            # until the controller re-aligns with the trajectory.
-            cross_track_now = math.sqrt(
-                (pose_x - waypoints[closest_idx, 0])**2 +
-                (pose_y - waypoints[closest_idx, 1])**2
-            )
-            cte_increasing = cross_track_now > prev_cte + 0.01  # rising CTE
-            is_accelerating = target_speed > current_speed_cmd   # trying to speed up
-            
-            if cte_increasing and is_accelerating and cross_track_now > CTE_HOLD_THRESHOLD:
-                # Cap the target speed — don't accelerate while drifting off-line
-                target_speed = min(target_speed, current_speed_cmd * CTE_SPEED_CAP_FACTOR)
-            
-            # ── Turn 15 (Stavelot) Exit Steering Attenuation ──
-            # Specifically cap velocity if steering angle is still active during 
-            # corner exit acceleration to prevent washing out onto the outer wall.
-            if 730 <= closest_idx <= 770 and is_accelerating and abs_steering > 0.1:
-                # Keep target speed tied closely to current speed (stop accelerating)
-                target_speed = min(target_speed, current_speed_cmd * 0.95)
-            
-            prev_cte = cross_track_now
-            
-            # Smooth speed command — reduced smoothing for faster braking response
-            current_speed_cmd = (SPEED_SMOOTHING * current_speed_cmd + 
-                                (1.0 - SPEED_SMOOTHING) * target_speed)
-            
+                atten_ratio = min(
+                    (abs_steering - STEER_ATTEN_THRESHOLD) /
+                    (MAX_STEERING - STEER_ATTEN_THRESHOLD), 1.0)
+                target_speed *= (1.0 - STEER_SPEED_ATTEN * atten_ratio)
+
+            # ── Friction-based speed cap (TASK 3c) ──
+            kappa_fric = max_kappa_ahead(closest_idx, FRIC_PREVIEW,
+                                         kappas, ds_arr)
+            v_fric = math.sqrt(FRIC_SAFETY * mu * 9.81 /
+                               max(kappa_fric, 1e-3))
+            target_speed = min(target_speed, max(v_fric, V_STALL))
+
+            # ── Dynamic v_floor (shrinks with speed-scale & friction) ──
+            v_floor = min(V_CMD_FLOOR * min(1.0, SPEED_SCALE),
+                          max(v_fric, V_STALL))
+
+            # ── Cross-track error (signed) ──
+            cte_s = signed_cte(pose_x, pose_y, waypoints, closest_idx)
+            cte_abs = abs(cte_s)
+            is_accelerating = target_speed > current_speed_cmd
+
+            # ── CTE-hold speed attenuation ──
+            cte_increasing = cte_abs > abs(prev_cte_signed) + 0.01
+            if (cte_increasing and is_accelerating
+                    and cte_abs > CTE_HOLD_THRESHOLD):
+                target_speed = min(target_speed,
+                                   max(current_speed_cmd, v_floor))
+
+            # ── Generic steering-load throttle hold (TASK 3b) ──
+            if is_accelerating and abs_steering > STEER_HOLD:
+                target_speed = min(target_speed,
+                                   max(current_speed_cmd, v_floor))
+
+            # ── Final floor ──
+            target_speed = max(target_speed, v_floor)
+
+            prev_cte_signed = cte_s
+
+            # ── Speed command smoothing / launch ramp ──
+            if abs(current_vel) < 2.0 and step_count < 200:
+                max_launch_v = current_speed_cmd + A_LAUNCH * DT * 2.0
+                current_speed_cmd = min(max_launch_v, target_speed)
+                current_speed_cmd = max(current_speed_cmd, 1.0)
+            else:
+                current_speed_cmd = (SPEED_SMOOTHING * current_speed_cmd +
+                                     (1.0 - SPEED_SMOOTHING) * target_speed)
+                current_speed_cmd = max(current_speed_cmd, v_floor)
+
             # ── Send action ──
             action = np.array([[steering, current_speed_cmd]])
             obs, step_reward, done, info = env.step(action)
-            env.render(mode='human')
-            
+            if not args.headless:
+                env.render(mode='human')
+
             # ── Track statistics ──
             step_count += 1
             max_speed_achieved = max(max_speed_achieved, abs(current_vel))
-            
-            # Check for lap completion (returned near start after traveling distance)
-            dist_to_start = math.sqrt(
-                (pose_x - start_x)**2 + (pose_y - start_y)**2
-            )
-            if dist_to_start > 10.0:
-                start_completed = True
-            if start_completed and dist_to_start < 2.0:
-                lap_time = time.time() - lap_start_time
-                print(f"\n🏁 LAP COMPLETED!")
-                print(f"   Lap time: {lap_time:.2f} s")
-                print(f"   Max speed: {max_speed_achieved:.2f} m/s")
-                print(f"   Steps: {step_count}")
-                # Reset for next lap
-                start_completed = False
-                lap_start_time = time.time()
-                step_count = 0
-                max_speed_achieved = 0.0
-            
-            # Periodic status log
-            if step_count % 200 == 0:
-                cross_track = math.sqrt(
-                    (pose_x - waypoints[closest_idx, 0])**2 +
-                    (pose_y - waypoints[closest_idx, 1])**2
-                )
-                print(f"  Step {step_count:5d} | "
-                      f"v={current_vel:5.2f} m/s (target={current_speed_cmd:5.2f}) | "
-                      f"steer={math.degrees(steering):+6.1f}° | "
-                      f"CTE={cross_track:.3f} m | "
-                      f"wp={closest_idx}/{N}")
-            
-            # ── Collision check ──
-            if info.get('collisions', [False])[0]:
-                print(f"\n💥 COLLISION at step {step_count}!")
-                print(f"   Position: ({pose_x:.2f}, {pose_y:.2f})")
-                print(f"   Speed: {current_vel:.2f} m/s")
-                print(f"   Waypoint: {closest_idx}")
+            lap_speeds.append(abs(current_vel))
+            lap_ctes.append(cte_abs)
+
+            # ── Logger ──
+            sim_t = step_count * DT
+            log_buffer.append((
+                f"{sim_t:.4f}", f"{pose_x:.4f}", f"{pose_y:.4f}",
+                f"{pose_theta:.4f}", f"{current_vel:.4f}",
+                f"{current_speed_cmd:.4f}",
+                f"{v_targets[closest_idx] * SPEED_SCALE:.4f}",
+                f"{steering:.5f}", f"{alpha:.5f}",
+                f"{lookahead_dist:.4f}", f"{kappa_prev:.5f}",
+                str(closest_idx), str(lookahead_idx),
+                f"{cte_s:.5f}"
+            ))
+
+            collision_flag = bool(info.get('collisions', [False])[0])
+
+            # ── Near-zero speed stall detection ──
+            if abs(current_vel) < STOP_VEL_THRESHOLD and step_count > 50:
+                _print_stop_diagnostics(
+                    f"vehicle near-stop (|v|={abs(current_vel):.3f})",
+                    closest_idx, current_speed_cmd, current_vel, cte_s,
+                    collision_flag, pose_x, pose_y, steering, local_kappa,
+                    step_count)
                 break
-            
-            time.sleep(0.01)
-    
+
+            # ── Collision ──
+            if collision_flag:
+                _print_stop_diagnostics(
+                    "COLLISION", closest_idx, current_speed_cmd,
+                    current_vel, cte_s, collision_flag, pose_x, pose_y,
+                    steering, local_kappa, step_count)
+                break
+
+            # ── Gym episode ended ──
+            if done:
+                _print_stop_diagnostics(
+                    "env done=True", closest_idx, current_speed_cmd,
+                    current_vel, cte_s, collision_flag, pose_x, pose_y,
+                    steering, local_kappa, step_count)
+                break
+
+            # ── Lap detection (unwrapped progress) ──
+            delta_idx = ((closest_idx - last_lap_idx + N // 2) % N) - N // 2
+            if delta_idx > 0:          # only count forward progress
+                unwrapped += delta_idx
+            last_lap_idx = closest_idx
+
+            if unwrapped >= N:
+                unwrapped -= N
+                laps_completed += 1
+                lap_sim_time = (step_count - lap_start_step) * DT
+                mean_v = float(np.mean(lap_speeds)) if lap_speeds else 0.0
+                max_v = float(np.max(lap_speeds)) if lap_speeds else 0.0
+                mean_cte = float(np.mean(lap_ctes)) if lap_ctes else 0.0
+                max_cte = float(np.max(lap_ctes)) if lap_ctes else 0.0
+                print(f"\n🏁 LAP COMPLETED  lap={laps_completed}  "
+                      f"sim_time={lap_sim_time:.2f}s  "
+                      f"max_v={max_v:.2f}  mean_v={mean_v:.2f}  "
+                      f"max_|CTE|={max_cte:.3f}  mean_|CTE|={mean_cte:.3f}")
+                lap_start_step = step_count
+                lap_speeds.clear()
+                lap_ctes.clear()
+                if laps_completed >= args.laps:
+                    print(f"\n✅ Completed {args.laps} lap(s). Exiting cleanly.")
+                    if args.log_all:
+                        run_path = _flush_log("run")
+                        print(f"   Full run log: {run_path}")
+                    break
+
+            # ── Periodic status log ──
+            if step_count % 200 == 0:
+                print(f"  Step {step_count:5d} | "
+                      f"v={current_vel:5.2f} m/s "
+                      f"(target={current_speed_cmd:5.2f}) | "
+                      f"steer={math.degrees(steering):+6.1f}° | "
+                      f"CTE={cte_s:+.3f} m | "
+                      f"ld={lookahead_dist:.2f} | "
+                      f"wp={closest_idx}/{N}")
+
+            if not args.headless:
+                time.sleep(0.01)
+
     except KeyboardInterrupt:
-        print("\n\n⏹ Stopped by user")
-        print(f"  Steps completed: {step_count}")
-        print(f"  Max speed achieved: {max_speed_achieved:.2f} m/s")
-    
+        print(f"\n\n⏹ Stopped by user (step {step_count})")
+        if args.log_all:
+            run_path = _flush_log("run")
+            print(f"   Run log: {run_path}")
+
     env.close()
     print("Environment closed.")
 
