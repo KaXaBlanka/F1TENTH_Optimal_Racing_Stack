@@ -26,7 +26,7 @@ WHEELBASE = 0.33          # F1TENTH axle distance [m]
 
 # Adaptive lookahead: ld_base = clip(L_MIN + K_LOOKAHEAD*v, L_MIN, LD_MAX)
 L_MIN = 0.6              # Minimum lookahead distance [m]
-K_LOOKAHEAD = 0.45        # Lookahead time horizon [s]
+K_LOOKAHEAD = 0.15        # Lookahead time horizon [s]
 LD_MAX = 4.0              # Maximum lookahead distance [m]
 LD_FLOOR = 0.8            # Hard floor on lookahead [m] (prevents steering saturation)
 KAPPA_LD_GAIN = 1.5       # Curvature lookahead attenuation gain
@@ -47,6 +47,7 @@ STOP_VEL_THRESHOLD = 0.20 # Near-zero speed detection [m/s]
 # Velocity lookahead (speed anticipation)
 LOOKAHEAD_VELOCITY_DISTANCE = 8.0  # Look ahead this far [m] for upcoming slow zones
 LOOKAHEAD_VELOCITY_POINTS = 16     # ~8.0m / 0.5m waypoint spacing
+V_WINDOW_PTS = 5
 
 # Steering-angle speed attenuation
 STEER_ATTEN_THRESHOLD = 0.262  # 15° — attenuation kicks in above this [rad]
@@ -60,7 +61,7 @@ CTE_HOLD_THRESHOLD = 0.15   # CTE increase [m] that triggers speed hold
 CTE_SPEED_CAP_FACTOR = 0.85 # Cap target speed to this fraction when CTE is growing
 
 # Friction-based speed cap
-FRIC_SAFETY = 0.8          # Fraction of mu*g circle used for speed cap
+FRIC_SAFETY = 0.9          # Fraction of mu*g circle used for speed cap
 FRIC_PREVIEW = 5.0         # Look-ahead distance for friction cap [m]
 
 # Launch ramp
@@ -217,18 +218,19 @@ def find_lookahead_target(pose_x, pose_y, waypoints, closest_idx,
 # =====================================================================
 # GET TARGET SPEED (velocity lookahead)
 # =====================================================================
-def get_target_speed(closest_idx, lookahead_idx, v_targets, num_avg=5):
+def get_target_speed(closest_idx, lookahead_idx, v_targets, num_avg=5, v_window_pts=None):
     N = len(v_targets)
     if lookahead_idx >= closest_idx:
         geometric_span = lookahead_idx - closest_idx + num_avg
     else:
         geometric_span = (N - closest_idx + lookahead_idx) + num_avg
 
-    effective_vel_points = LOOKAHEAD_VELOCITY_POINTS
+    vel_pts = v_window_pts if v_window_pts is not None else V_WINDOW_PTS
+    effective_vel_points = vel_pts
     local_speed = v_targets[closest_idx]
     if local_speed > 6.0:
         speed_scale = 1.0 + 0.25 * (local_speed - 6.0)
-        effective_vel_points = int(LOOKAHEAD_VELOCITY_POINTS * speed_scale)
+        effective_vel_points = int(vel_pts * speed_scale)
     span = max(geometric_span, effective_vel_points)
     span = min(span, N // 2)
 
@@ -257,6 +259,9 @@ def pure_pursuit_steering(pose_x, pose_y, pose_theta, target_x, target_y,
 # MAIN
 # =====================================================================
 def main():
+    global K_LOOKAHEAD, L_MIN, LD_MAX, KAPPA_LD_GAIN, LD_FLOOR, FRIC_SAFETY
+    global V_WINDOW_PTS, SPEED_SMOOTHING, FRIC_PREVIEW
+
     parser = argparse.ArgumentParser(description="F1TENTH Adaptive Pure Pursuit")
     parser.add_argument("--speed-scale", type=float, default=0.6,
                         help="Multiply v_target by this factor (default 0.6)")
@@ -268,13 +273,43 @@ def main():
                         help="Number of laps to complete before exiting")
     parser.add_argument("--log-all", action="store_true",
                         help="Write full run log to results/run_*.csv")
+    parser.add_argument("--k-lookahead", type=float, default=K_LOOKAHEAD,
+                        help=f"Lookahead time horizon [s] (default {K_LOOKAHEAD})")
+    parser.add_argument("--l-min", type=float, default=L_MIN,
+                        help=f"Minimum lookahead distance [m] (default {L_MIN})")
+    parser.add_argument("--ld-max", type=float, default=LD_MAX,
+                        help=f"Maximum lookahead distance [m] (default {LD_MAX})")
+    parser.add_argument("--kappa-ld-gain", type=float, default=KAPPA_LD_GAIN,
+                        help=f"Curvature lookahead attenuation gain (default {KAPPA_LD_GAIN})")
+    parser.add_argument("--ld-floor", type=float, default=LD_FLOOR,
+                        help=f"Hard floor on lookahead [m] (default {LD_FLOOR})")
+    parser.add_argument("--fric-safety", type=float, default=FRIC_SAFETY,
+                        help=f"Friction circle safety fraction (default {FRIC_SAFETY})")
+    parser.add_argument("--v-window-pts", type=int, default=V_WINDOW_PTS,
+                        help=f"Number of waypoints ahead for min target speed (default {V_WINDOW_PTS})")
+    parser.add_argument("--speed-smoothing", type=float, default=SPEED_SMOOTHING,
+                        help=f"Exponential smoothing coefficient of speed command (default {SPEED_SMOOTHING})")
+    parser.add_argument("--fric-preview", type=float, default=FRIC_PREVIEW,
+                        help=f"Look-ahead distance for friction cap in meters (default {FRIC_PREVIEW})")
     args = parser.parse_args()
 
     SPEED_SCALE = args.speed_scale
+    K_LOOKAHEAD = args.k_lookahead
+    L_MIN = args.l_min
+    LD_MAX = args.ld_max
+    KAPPA_LD_GAIN = args.kappa_ld_gain
+    LD_FLOOR = args.ld_floor
+    FRIC_SAFETY = args.fric_safety
+    V_WINDOW_PTS = args.v_window_pts
+    SPEED_SMOOTHING = args.speed_smoothing
+    FRIC_PREVIEW = args.fric_preview
 
     print("=" * 60)
     print("F1TENTH Track-Agnostic Adaptive Pure Pursuit Controller")
     print(f"  speed-scale={SPEED_SCALE}  headless={args.headless}  laps={args.laps}")
+    print(f"  k-lookahead={K_LOOKAHEAD}  l-min={L_MIN}  ld-max={LD_MAX}  "
+          f"kappa-ld-gain={KAPPA_LD_GAIN}  ld-floor={LD_FLOOR}  fric-safety={FRIC_SAFETY}")
+    print(f"  v-window-pts={V_WINDOW_PTS}  speed-smoothing={SPEED_SMOOTHING}  fric-preview={FRIC_PREVIEW}")
     print("=" * 60)
 
     # ── Load raceline ──
@@ -332,23 +367,56 @@ def main():
     lap_speeds = []
     lap_ctes = []
 
-    # ── Mini logger ──
-    log_buffer = collections.deque(maxlen=500)
+    # ── Mini logger & full logger ──
+    crash_buffer = collections.deque(maxlen=500)
+    full_run_log = []
+    run_log_written = False
 
-    def _flush_log(tag):
-        """Write log_buffer to results/<tag>_YYYYMMDD_HHMMSS.csv."""
+    def _write_csv(tag, data_rows):
+        """Write rows to results/<tag>_s<scale>_k<k_lookahead>..._YYYYMMDD_HHMMSS.csv, ensuring unique filename."""
         os.makedirs("results", exist_ok=True)
         ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-        path = f"results/{tag}_{ts}.csv"
+        extra_parts = ""
+        if V_WINDOW_PTS != 16:
+            extra_parts += f"_vw{V_WINDOW_PTS}"
+        if abs(SPEED_SMOOTHING - 0.3) > 1e-6:
+            extra_parts += f"_sm{SPEED_SMOOTHING}"
+        if abs(FRIC_PREVIEW - 5.0) > 1e-6:
+            extra_parts += f"_fp{FRIC_PREVIEW}"
+        if abs(L_MIN - 0.6) > 1e-6:
+            extra_parts += f"_lmin{L_MIN}"
+        if abs(LD_MAX - 4.0) > 1e-6:
+            extra_parts += f"_ldmax{LD_MAX}"
+        if abs(KAPPA_LD_GAIN - 1.5) > 1e-6:
+            extra_parts += f"_kgain{KAPPA_LD_GAIN}"
+        if abs(LD_FLOOR - 0.8) > 1e-6:
+            extra_parts += f"_ldfloor{LD_FLOOR}"
+        if abs(FRIC_SAFETY - 0.8) > 1e-6:
+            extra_parts += f"_fs{FRIC_SAFETY}"
+        base_path = f"results/{tag}_s{SPEED_SCALE}_k{K_LOOKAHEAD}{extra_parts}_{ts}.csv"
+        path = base_path
+        counter = 1
+        while os.path.exists(path):
+            path = f"results/{tag}_s{SPEED_SCALE}_k{K_LOOKAHEAD}{extra_parts}_{ts}_{counter}.csv"
+            counter += 1
         with open(path, "w", newline="") as f:
             w = csv.writer(f)
             w.writerow(["sim_t", "x", "y", "theta", "v", "v_cmd",
                          "v_target", "delta", "alpha", "ld",
                          "kappa_prev", "closest_idx", "lookahead_idx",
                          "cte_signed"])
-            for row in log_buffer:
+            for row in data_rows:
                 w.writerow(row)
         return path
+
+    def _flush_run_log():
+        nonlocal run_log_written
+        if args.log_all and not run_log_written:
+            path = _write_csv("run", full_run_log)
+            print(f"   Full run log   : {path}")
+            run_log_written = True
+            return path
+        return None
 
     def _print_stop_diagnostics(reason, closest_idx, current_speed_cmd,
                                 current_vel, cte_s, collision_flag, pose_x,
@@ -363,11 +431,12 @@ def main():
         print(f"   Steering       : {math.degrees(steering):+.1f}°")
         print(f"   Local κ        : {local_kappa:.4f} 1/m")
         print(f"   Step           : {step_count}")
-        crash_path = _flush_log("crash")
+        crash_path = _write_csv("crash", crash_buffer)
         print(f"   Crash log      : {crash_path}")
+        _flush_run_log()
 
     try:
-        while not done:
+        while True:
             # ── Read vehicle state ──
             pose_x = obs['poses_x'][0]
             pose_y = obs['poses_y'][0]
@@ -406,7 +475,8 @@ def main():
 
             # ── Target speed (with speed-scale) ──
             target_speed = get_target_speed(
-                closest_idx, lookahead_idx, v_targets
+                closest_idx, lookahead_idx, v_targets,
+                v_window_pts=V_WINDOW_PTS
             ) * SPEED_SCALE
 
             # ── Steering-angle speed attenuation ──
@@ -474,7 +544,7 @@ def main():
 
             # ── Logger ──
             sim_t = step_count * DT
-            log_buffer.append((
+            log_row = (
                 f"{sim_t:.4f}", f"{pose_x:.4f}", f"{pose_y:.4f}",
                 f"{pose_theta:.4f}", f"{current_vel:.4f}",
                 f"{current_speed_cmd:.4f}",
@@ -483,7 +553,10 @@ def main():
                 f"{lookahead_dist:.4f}", f"{kappa_prev:.5f}",
                 str(closest_idx), str(lookahead_idx),
                 f"{cte_s:.5f}"
-            ))
+            )
+            crash_buffer.append(log_row)
+            if args.log_all:
+                full_run_log.append(log_row)
 
             collision_flag = bool(info.get('collisions', [False])[0])
 
@@ -500,14 +573,6 @@ def main():
             if collision_flag:
                 _print_stop_diagnostics(
                     "COLLISION", closest_idx, current_speed_cmd,
-                    current_vel, cte_s, collision_flag, pose_x, pose_y,
-                    steering, local_kappa, step_count)
-                break
-
-            # ── Gym episode ended ──
-            if done:
-                _print_stop_diagnostics(
-                    "env done=True", closest_idx, current_speed_cmd,
                     current_vel, cte_s, collision_flag, pose_x, pose_y,
                     steering, local_kappa, step_count)
                 break
@@ -529,15 +594,16 @@ def main():
                 print(f"\n🏁 LAP COMPLETED  lap={laps_completed}  "
                       f"sim_time={lap_sim_time:.2f}s  "
                       f"max_v={max_v:.2f}  mean_v={mean_v:.2f}  "
-                      f"max_|CTE|={max_cte:.3f}  mean_|CTE|={mean_cte:.3f}")
+                      f"max_|CTE|={max_cte:.3f}  mean_|CTE|={mean_cte:.3f}  "
+                      f"k_lookahead={K_LOOKAHEAD}  l_min={L_MIN}  ld_max={LD_MAX}  "
+                      f"kappa_ld_gain={KAPPA_LD_GAIN}  ld_floor={LD_FLOOR}  fric_safety={FRIC_SAFETY}  "
+                      f"v_window_pts={V_WINDOW_PTS}  speed_smoothing={SPEED_SMOOTHING}  fric_preview={FRIC_PREVIEW}")
                 lap_start_step = step_count
                 lap_speeds.clear()
                 lap_ctes.clear()
                 if laps_completed >= args.laps:
                     print(f"\n✅ Completed {args.laps} lap(s). Exiting cleanly.")
-                    if args.log_all:
-                        run_path = _flush_log("run")
-                        print(f"   Full run log: {run_path}")
+                    _flush_run_log()
                     break
 
             # ── Periodic status log ──
@@ -555,9 +621,9 @@ def main():
 
     except KeyboardInterrupt:
         print(f"\n\n⏹ Stopped by user (step {step_count})")
-        if args.log_all:
-            run_path = _flush_log("run")
-            print(f"   Run log: {run_path}")
+        _flush_run_log()
+
+    _flush_run_log()
 
     env.close()
     print("Environment closed.")
