@@ -306,6 +306,9 @@ def run_checks(planned, drive_results, scales):
             continue
 
         log_m = dr.get("log_metrics", {})
+        if "max_lat_accel" not in log_m or "min_wall_dist" not in log_m:
+            hard.append("HARD FAIL: scale %s - log metrics missing (%s)" % (s, log_m.get("error", "no log")))
+            continue
 
         # HARD: lap completed — already OK
         # HARD: scale 1.0 time <= 96.6 s
@@ -441,7 +444,8 @@ def main():
                     log_m = analyse_drive_log(log_path, wdf, planned_wall_d)
                     dr["log_metrics"] = log_m
                     # format wp as string for display
-                    log_m["min_wall_wp"] = str(log_m["min_wall_wp"])
+                    if "min_wall_wp" in log_m:
+                        log_m["min_wall_wp"] = str(log_m["min_wall_wp"])
                 else:
                     dr["log_metrics"] = {"error": f"log file not found: {log_path}"}
             drive_results[s] = dr
