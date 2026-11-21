@@ -70,8 +70,6 @@ CORNER_APEX = {
 T1_APEX = CORNER_APEX[1]
 T1_ENTRY_START = 5             # Stay outer / delay turn-in earlier
 T1_ENTRY_END = 28
-T1_ZONE_START = 5
-T1_ZONE_END = 45
 T1_OUTER_IS_LEFT = True        # Right-hander → outer = left (+α)
 T1_ENTRY_ALPHA_BIAS = 0.25     # Extra outward α on entry [m]
 
@@ -890,22 +888,11 @@ def compute_velocity_profile(kappa, ds):
                 # Ensure we never stall: keep at least previous speed when unwound
                 v_profile[i] = max(v_profile[i], v_profile[prev])
     
-    # ── Step 10: Turn 1 hairpin floor — raise toward ~3.8 m/s (friction-limited) ──
-    for i in range(T1_ZONE_START, min(T1_ZONE_END + 1, N)):
-        floor_v = min(V_HAIRPIN_MAX, v_corner[i])
-        if v_profile[i] < floor_v:
-            v_profile[i] = floor_v
-        # Never exceed local friction limit
-        v_profile[i] = min(v_profile[i], v_corner[i], V_MAX)
-    # Light smooth over T1 zone edges
-    t1_sl = slice(max(0, T1_ZONE_START - 2), min(N, T1_ZONE_END + 3))
-    v_t1 = v_profile.copy()
-    v_t1[t1_sl] = uniform_filter1d(v_profile, size=5, mode='wrap')[t1_sl]
-    # Re-apply floor + friction clip after smooth
-    for i in range(T1_ZONE_START, min(T1_ZONE_END + 1, N)):
-        v_t1[i] = max(v_t1[i], min(V_HAIRPIN_MAX, v_corner[i]))
-        v_t1[i] = min(v_t1[i], v_corner[i], V_MAX)
-    v_profile = v_t1
+    # ── Step 10: Generic hairpin floor — raise toward ~3.8 m/s (friction-limited) ──
+    for i in range(N):
+        if hairpin_cap_mask[i]:
+            v_profile[i] = max(v_profile[i], min(V_HAIRPIN_MAX, v_corner[i]))
+            v_profile[i] = min(v_profile[i], v_corner[i], V_MAX)
     
     # ── Step 11: Strict global velocity floor — never 0 / never stall ──
     # v_target = max(V_FLOOR, v_calculated) for every waypoint
