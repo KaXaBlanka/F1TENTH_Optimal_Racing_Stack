@@ -27,9 +27,6 @@ from scipy.interpolate import CubicSpline, CubicHermiteSpline
 from scipy.ndimage import uniform_filter1d, gaussian_filter1d
 from scipy.signal import savgol_filter
 
-# Set to False to run pure optimization without artificial pit-wall/velocity overrides
-USE_PIT_HACKS = False
-
 # =====================================================================
 # VEHICLE PARAMETERS (from f1tenth_gym dynamic_models.py)
 # =====================================================================
@@ -126,14 +123,6 @@ T15_OUTER_IS_LEFT = True       # Stavelot exit outer wall is the left boundary
 T15_NARROW_EXIT_START = 744    # Pinch where outer half-width ≈ 0.5 m
 T15_NARROW_EXIT_END = 755
 
-# ── Pit straight (T20 Bus Stop exit → T1 La Source braking) ──
-# Wraps across the lap closure. Geometry is de-kinked; speed locks at V_MAX.
-T20_APEX = CORNER_APEX[20]
-T20_EXIT_START = 1028          # Bus Stop exit / start of pit straight
-PIT_GEOM_END = 4               # Separated from T1_ENTRY_START=5 to prevent double-adjustments
-T1_BRAKE_START = 2             # Hold V_MAX until here (incl.); brake after toward La Source
-PIT_ALPHA_SMOOTH_PASSES = 8    # Moving-average passes to kill pit-wall wobbles
-
 V_MAX = 8.0            # Maximum allowed speed [m/s] (conservative for safety)
 V_MIN = 1.5            # Minimum speed — never slower than this [m/s]
 V_FLOOR = 3.5          # Strict global floor for all waypoints [m/s] (prevents stop/stall)
@@ -159,95 +148,6 @@ def wrap_index_range(N, start, end):
     if start <= end:
         return list(range(start, end + 1))
     return list(range(start, N)) + list(range(0, end + 1))
-
-
-def smooth_pit_straight(alpha_opt, x_ref, y_ref, nx, ny, w_right, w_left):
-    """
-    Remove pit-wall map wobbles on the main straight (T20 exit → T1 entry).
-
-    Rebuilds the path as a Cartesian straight-line blend between the T20-exit
-    and T1-entry endpoints, then projects back onto local track normals and
-    clamps inside the feasible corridor. This eliminates discrete pit-lane /
-    wall kinks that α-space smoothing alone cannot remove.
-    """
-    N = len(alpha_opt)
-    idxs = wrap_index_range(N, T20_EXIT_START, PIT_GEOM_END)
-    if len(idxs) < 3:
-        return alpha_opt
-
-    alpha = alpha_opt.copy()
-    i0, i1 = idxs[0], idxs[-1]
-    x0 = x_ref[i0] + alpha[i0] * nx[i0]
-    y0 = y_ref[i0] + alpha[i0] * ny[i0]
-    x1 = x_ref[i1] + alpha[i1] * nx[i1]
-    y1 = y_ref[i1] + alpha[i1] * ny[i1]
-    M = len(idxs)
-
-    for j, i in enumerate(idxs):
-        t = j / (M - 1)
-        # Straight line in world XY between endpoints
-        xt = (1.0 - t) * x0 + t * x1
-        yt = (1.0 - t) * y0 + t * y1
-        # Project onto local normal → α, then blend toward corridor centre
-        a_proj = (xt - x_ref[i]) * nx[i] + (yt - y_ref[i]) * ny[i]
-        centre = 0.5 * (w_left[i] - w_right[i])
-        alpha[i] = 0.55 * a_proj + 0.45 * centre
-
-    # Light polish
-    for _ in range(max(2, PIT_ALPHA_SMOOTH_PASSES // 2)):
-        alpha_new = alpha.copy()
-        for j, i in enumerate(idxs):
-            prev = idxs[max(0, j - 1)]
-            nxt = idxs[min(M - 1, j + 1)]
-            alpha_new[i] = 0.60 * alpha[i] + 0.20 * alpha[prev] + 0.20 * alpha[nxt]
-        alpha = alpha_new
-
-    # Feasible corridor clamp
-    for i in idxs:
-        a_min = -(w_right[i] - MIN_WALL_CLEARANCE)
-        a_max = w_left[i] - MIN_WALL_CLEARANCE
-        if a_min > a_max:
-            alpha[i] = 0.5 * (w_left[i] - w_right[i])
-        else:
-            alpha[i] = float(np.clip(alpha[i], a_min, a_max))
-
-    return alpha
-
-
-def apply_pit_straight_velocity(v_profile, ds):
-    """
-    Monotonic accel out of T20 to V_MAX, then hold V_MAX until T1 braking.
-
-    Overrides false κ / hairpin-anticipation dips caused by pit-wall artifacts.
-    """
-    N = len(v_profile)
-    idxs = wrap_index_range(N, T20_EXIT_START, T1_BRAKE_START)
-    if len(idxs) < 2:
-        return v_profile
-
-    v = v_profile.copy()
-    # Monotonic acceleration-limited ramp toward V_MAX
-    for k in range(1, len(idxs)):
-        i = idxs[k]
-        prev = idxs[k - 1]
-        v_accel = np.sqrt(max(v[prev], 0.0) ** 2 + 2.0 * A_MAX_ACCEL * ds[prev])
-        # Never decelerate on the pit straight; climb to / stay at V_MAX
-        v[i] = min(V_MAX, max(v[prev], min(v_accel, V_MAX)))
-
-    # Hard lock: once V_MAX is reached, remaining straight stays at V_MAX
-    hit_vmax = False
-    for i in idxs:
-        if v[i] >= V_MAX - 1e-6:
-            hit_vmax = True
-        if hit_vmax:
-            v[i] = V_MAX
-
-    # If ramp never quite hits V_MAX (numerical), force the latter half
-    mid = len(idxs) // 3
-    for i in idxs[mid:]:
-        v[i] = V_MAX
-
-    return v
 
 
 def compute_normals(x, y):
@@ -1565,19 +1465,6 @@ def main():
             y_opt[i] = y_ref[i] + alpha_opt[i] * ny[i]
     print(f"  → Turn 10–11 outward setup nudges: {t10_nudge}")
     
-    # ── Pit straight geometry: kill T20→T1 map wobbles / pit-wall kinks ──
-    if USE_PIT_HACKS:
-        print(f"\n  ── [USE_PIT_HACKS=True] Smoothing pit straight geometry "
-              f"(wp {T20_EXIT_START}→{PIT_GEOM_END}, wraps)...")
-        alpha_opt = smooth_pit_straight(
-            alpha_opt, x_ref, y_ref, nx, ny, w_right, w_left
-        )
-        x_opt = x_ref + alpha_opt * nx
-        y_opt = y_ref + alpha_opt * ny
-        print(f"  ✓ Pit-straight α de-kinked ({PIT_ALPHA_SMOOTH_PASSES} smooth passes)")
-    else:
-        print(f"\n  ── [USE_PIT_HACKS=False] Skipping pit straight geometry override (using pure OSQP trajectory)")
-    
     # ═══════════════════════════════════════════════════════════
     # FINAL GLOBAL WALL CLEARANCE CLAMP (NON-NEGOTIABLE)
     # Runs AFTER all local nudges so nothing can leave a point
@@ -1628,15 +1515,6 @@ def main():
     kappa = np.asarray(kappa[:N], dtype=float).copy()
     ds = np.asarray(ds[:N], dtype=float).copy()
     
-    # Suppress false κ spikes on the pit straight if USE_PIT_HACKS is enabled
-    if USE_PIT_HACKS:
-        pit_idx = wrap_index_range(N, T20_EXIT_START, T1_BRAKE_START)
-        kappa[pit_idx] = np.minimum(kappa[pit_idx], 0.01)
-        print(f"  → [USE_PIT_HACKS=True] Pit-straight κ capped at ≤0.01 "
-              f"(max now {kappa[pit_idx].max():.4f} on wp {T20_EXIT_START}→{T1_BRAKE_START})")
-    else:
-        print(f"  → [USE_PIT_HACKS=False] Keeping natural spline curvature across pit straight")
-    
     print(f"  → Curvature range: [{kappa.min():.4f}, {kappa.max():.4f}] 1/m")
     print(f"  → Tightest corner radius: {1.0/kappa.max():.2f} m")
     print(f"  → Total track length: {ds.sum():.1f} m")
@@ -1647,20 +1525,6 @@ def main():
           f"max={t15_ds.max():.3f} m (NaNs={np.isnan(x_opt).sum() + np.isnan(y_opt).sum()})")
     
     v_profile = compute_velocity_profile(kappa, ds)
-    
-    # Pit straight velocity: monotonic accel to V_MAX if pit hacks enabled
-    if USE_PIT_HACKS:
-        v_before = v_profile.copy()
-        v_profile = apply_pit_straight_velocity(v_profile, ds)
-        pit_idxs = wrap_index_range(N, T20_EXIT_START, T1_BRAKE_START)
-        pit_v = v_profile[pit_idxs]
-        n_vmax = int(np.sum(np.abs(pit_v - V_MAX) < 1e-6))
-        print(f"  → [USE_PIT_HACKS=True] Pit straight V_MAX lock: {n_vmax}/{len(pit_idxs)} pts at {V_MAX} m/s "
-              f"(wp {T20_EXIT_START}→{T1_BRAKE_START})")
-        print(f"  → Pit straight speed: min={pit_v.min():.2f} max={pit_v.max():.2f} "
-              f"(was min={v_before[pit_idxs].min():.2f})")
-    else:
-        print(f"  → [USE_PIT_HACKS=False] Velocity profile computed purely from kinematics (no V_MAX override)")
     
     print(f"  → Speed range: [{v_profile.min():.2f}, {v_profile.max():.2f}] m/s")
     print(f"  → Mean speed: {v_profile.mean():.2f} m/s")
