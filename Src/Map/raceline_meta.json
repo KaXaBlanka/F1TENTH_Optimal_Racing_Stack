@@ -1,0 +1,29 @@
+{
+  "n_points": 1082,
+  "lap_length_m": 547.081,
+  "params": {
+    "sigma_m": 0.5,
+    "k_in": 0.06,
+    "k_out": 0.03,
+    "min_peak": 0.12,
+    "min_len_m": 1.5,
+    "merge_gap_m": 6.0
+  },
+  "spawn": {
+    "row": 0,
+    "x": 5.594044234487734,
+    "y": -7.8184758994942385,
+    "heading_rad": 2.129572
+  },
+  "n_corners": 15,
+  "first_corner_after_spawn": {
+    "corner_id": "C1",
+    "entry_row": 55,
+    "distance_from_spawn_m": 27.147
+  },
+  "longest_straight": {
+    "start_row": 278,
+    "end_row": 333,
+    "length_m": 28.005
+  }
+}
