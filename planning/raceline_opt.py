@@ -18,6 +18,8 @@ After computing the optimal geometric path, this module:
 Author: Tuğrul Kalaycıoğlu — F1TENTH Capstone Project
 """
 
+import argparse
+import sys
 import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
@@ -139,6 +141,7 @@ MIN_WALL_CLEARANCE = 0.42  # Absolute minimum Euclidean distance to ANY wall [m]
 HAIRPIN_KAPPA_THRESHOLD = 0.35  # Curvature above which a section is classified as hairpin [1/m]
 V_HAIRPIN_MAX = 3.8        # Hard speed cap for hairpin sections [m/s] (raised for La Source)
 HAIRPIN_BRAKE_EXTRA = 20   # Extra braking anticipation before hairpin entry [waypoints] (~10 m)
+START_OFFSET_M = 25.35     # Metres before the first track waypoint where the spawn row is placed
 
 
 def wrap_index_range(N, start, end):
@@ -944,7 +947,7 @@ def estimate_lap_time(v_profile, ds):
     return np.sum(dt)
 
 
-def main():
+def main(start_offset_m=START_OFFSET_M):
     print("=" * 60)
     print("F1TENTH Minimum Curvature Raceline Optimizer")
     print("Track: Spa-Francorchamps | Vehicle: F1TENTH")
@@ -1541,12 +1544,16 @@ def main():
     print(f"  → Improvement: {((constant_3_time - lap_time) / constant_3_time * 100):.1f}%")
     
     # ═══════════════════════════════════════════════════════════
-    # 6. ROTATE SPAWN POINT (STEP 3) & SAVE RESULTS
+    # 6. ROTATE SPAWN POINT & SAVE RESULTS
     # ═══════════════════════════════════════════════════════════
-    # Position row 0 on a clean straight segment ~28 m BEFORE T1 entry
-    START_SHIFT = 1032  # Waypoint index on pit straight to become row 0
-    print(f"\n[7/7] Rotating spawn point by {START_SHIFT} waypoints and saving results...")
-    print(f"  → New row 0 is at original wp {START_SHIFT} (~28 m before T1 entry)")
+    # Position row 0 using metric start offset before the first track waypoint
+    ref_ds = np.hypot(np.roll(x_ref, -1) - x_ref, np.roll(y_ref, -1) - y_ref)
+    ref_loop_length = float(np.sum(ref_ds))
+    mean_spacing = ref_loop_length / N
+    START_SHIFT = (N - int(round(start_offset_m / mean_spacing))) % N
+    print(f"\n[7/7] Rotating spawn point by {START_SHIFT} waypoints ({start_offset_m:.2f} m offset, mean spacing {mean_spacing:.3f} m, N={N})...")
+    print(f"  → Computed START_SHIFT: {START_SHIFT}")
+    print(f"  → New row 0 is at original wp {START_SHIFT} ({start_offset_m:.2f} m before wp 0)")
 
     x_opt_save = np.roll(x_opt, -START_SHIFT)
     y_opt_save = np.roll(y_opt, -START_SHIFT)
@@ -1646,4 +1653,14 @@ def main():
 
 
 if __name__ == '__main__':
-    main()
+    parser = argparse.ArgumentParser(
+        description="F1TENTH Minimum Curvature Raceline Optimizer"
+    )
+    parser.add_argument(
+        "--start-offset-m",
+        type=float,
+        default=START_OFFSET_M,
+        help=f"Metres before first track waypoint for spawn row (default: {START_OFFSET_M})",
+    )
+    args = parser.parse_args()
+    main(start_offset_m=args.start_offset_m)
