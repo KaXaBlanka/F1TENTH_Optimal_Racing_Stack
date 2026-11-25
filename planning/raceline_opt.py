@@ -136,6 +136,9 @@ BOUNDARY_XY_WINDOW = 11      # Savitzky–Golay window for bound X/Y (odd, reduc
 BOUNDARY_XY_POLYORDER = 3   # Polynomial order for boundary XY smoothing
 BOUNDARY_XY_GAUSS_SIGMA = 1.0  # Gaussian polish on wall polylines [waypoints] (reduced from 2.5)
 MIN_WALL_CLEARANCE = 0.42  # Absolute minimum Euclidean distance to ANY wall [m] (global hard floor)
+MAP_PNG = 'Src/Map/Spa_map.png'    # Occupancy map used as the ground truth for wall clearance
+MAP_YAML = 'Src/Map/Spa_map.yaml'
+MAP_CLEARANCE_M = 0.41     # Min distance from the path to the real map wall [m] (0 disables the map constraint)
 HAIRPIN_KAPPA_THRESHOLD = 0.35  # Curvature above which a section is classified as hairpin [1/m]
 V_HAIRPIN_MAX = 3.8        # Hard speed cap for hairpin sections [m/s] (raised for La Source)
 HAIRPIN_BRAKE_EXTRA = 20   # Extra braking anticipation before hairpin entry [waypoints] (~10 m)
@@ -149,6 +152,70 @@ def wrap_index_range(N, start, end):
     if start <= end:
         return list(range(start, end + 1))
     return list(range(start, N)) + list(range(0, end + 1))
+
+
+def map_clearance_bounds(x_ref, y_ref, nx, ny, w_right, w_left, clearance,
+                         map_png=MAP_PNG, map_yaml=MAP_YAML, K=4, pad_px=18, step=0.02):
+    """
+    Lateral bounds [lo, hi] per reference point (offset along the normal, + = left)
+    such that the distance from the offset point to the nearest wall of the
+    occupancy map is >= clearance.
+
+    The track widths used by the QP come from sparse ray-casting and a smoothing
+    step, so sharp convex wall corners (hairpin apex) can be missed by tenths of a
+    metre. This measures the real map instead: sub-pixel Euclidean distance
+    (free mask upsampled K times, local crops), sampled every `step` metres along
+    each normal. The interval is the connected set around the best-clearance point
+    where clearance holds; where the corridor is narrower than 2*clearance the
+    bound collapses to the point with the largest clearance.
+
+    Returns (lo, hi, n_tight) with n_tight = number of points where the corridor
+    cannot satisfy the requested clearance.
+    """
+    import yaml
+    from PIL import Image
+    from scipy.ndimage import distance_transform_edt, map_coordinates
+    with open(map_yaml, 'r') as f:
+        meta = yaml.safe_load(f)
+    res = float(meta['resolution'])
+    ox, oy = float(meta['origin'][0]), float(meta['origin'][1])
+    free = np.array(Image.open(map_png).convert('L')) >= 200
+    H, W = free.shape
+    N = len(x_ref)
+    lo = np.zeros(N)
+    hi = np.zeros(N)
+    n_tight = 0
+    for i in range(N):
+        betas = np.arange(-(w_right[i] + 0.3), w_left[i] + 0.3 + step, step)
+        px = x_ref[i] + betas * nx[i]
+        py = y_ref[i] + betas * ny[i]
+        col_f = (px - ox) / res
+        row_f = H - (py - oy) / res
+        r0 = max(int(np.floor(row_f.min())) - pad_px, 0)
+        r1 = min(int(np.ceil(row_f.max())) + pad_px + 1, H)
+        c0 = max(int(np.floor(col_f.min())) - pad_px, 0)
+        c1 = min(int(np.ceil(col_f.max())) + pad_px + 1, W)
+        crop = free[r0:r1, c0:c1]
+        if r1 <= r0 or c1 <= c0 or crop.all():
+            lo[i], hi[i] = betas[0], betas[-1]
+            continue
+        up = np.kron(crop, np.ones((K, K), dtype=bool))
+        du = distance_transform_edt(up) * (res / K)
+        g = map_coordinates(du, [(row_f - r0) * K - 0.5, (col_f - c0) * K - 0.5],
+                            order=1, mode='nearest')
+        j = int(np.argmax(g))
+        if g[j] < clearance:
+            lo[i] = hi[i] = betas[j]
+            n_tight += 1
+            continue
+        jl = j
+        while jl > 0 and g[jl - 1] >= clearance:
+            jl -= 1
+        jr = j
+        while jr < len(betas) - 1 and g[jr + 1] >= clearance:
+            jr += 1
+        lo[i], hi[i] = betas[jl], betas[jr]
+    return lo, hi, n_tight
 
 
 def compute_normals(x, y):
@@ -934,7 +1001,7 @@ def estimate_lap_time(v_profile, ds):
     return np.sum(dt)
 
 
-def main(start_offset_m=START_OFFSET_M):
+def main(start_offset_m=START_OFFSET_M, map_clearance_m=MAP_CLEARANCE_M):
     print("=" * 60)
     print("F1TENTH Minimum Curvature Raceline Optimizer")
     print("Track: Spa-Francorchamps | Vehicle: F1TENTH")
@@ -1128,6 +1195,21 @@ def main(start_offset_m=START_OFFSET_M):
     
     lower = -w_right + margin_right
     upper = w_left - margin_left
+    
+    # ── Map-based clearance bounds (real wall geometry, sub-pixel) ──
+    lo_map = hi_map = None
+    if map_clearance_m and map_clearance_m > 0:
+        lo_map, hi_map, n_tight_map = map_clearance_bounds(
+            x_ref, y_ref, nx, ny, w_right, w_left, map_clearance_m)
+        new_lower = np.maximum(lower, lo_map)
+        new_upper = np.minimum(upper, hi_map)
+        crossed = new_lower >= new_upper
+        new_lower[crossed] = lo_map[crossed]
+        new_upper[crossed] = hi_map[crossed]
+        n_bind = int(np.sum((new_lower > lower + 1e-9) | (new_upper < upper - 1e-9)))
+        print(f"  → Map clearance bounds ({map_clearance_m:.2f} m from real walls): "
+              f"tightened {n_bind} of {N} points; {n_tight_map} points cannot reach the clearance")
+        lower, upper = new_lower, new_upper
     
     # Ensure feasibility: lower must be < upper everywhere
     infeasible_mask = lower >= upper
@@ -1492,6 +1574,16 @@ def main(start_offset_m=START_OFFSET_M):
     
     # Ensure the path forms a proper closed loop for spline fitting
     # by making the last point identical to the first
+    # ── Final map clearance guarantee (the nudge steps above may have moved points) ──
+    if lo_map is not None:
+        alpha_now = (x_opt - x_ref) * nx + (y_opt - y_ref) * ny
+        alpha_fix = np.clip(alpha_now, lo_map, hi_map)
+        n_fix = int(np.sum(np.abs(alpha_fix - alpha_now) > 1e-6))
+        x_opt = x_opt + (alpha_fix - alpha_now) * nx
+        y_opt = y_opt + (alpha_fix - alpha_now) * ny
+        print(f"  → Final map-clearance clip: {n_fix} points moved "
+              f"(max shift {np.max(np.abs(alpha_fix - alpha_now)):.3f} m)")
+    
     x_opt_closed = np.append(x_opt, x_opt[0])
     y_opt_closed = np.append(y_opt, y_opt[0])
     
@@ -1649,5 +1741,11 @@ if __name__ == '__main__':
         default=START_OFFSET_M,
         help=f"Metres before first track waypoint for spawn row (default: {START_OFFSET_M})",
     )
+    parser.add_argument(
+        "--map-clearance",
+        type=float,
+        default=MAP_CLEARANCE_M,
+        help=f"Min distance to the real map wall in metres, 0 disables (default: {MAP_CLEARANCE_M})",
+    )
     args = parser.parse_args()
-    main(start_offset_m=args.start_offset_m)
+    main(start_offset_m=args.start_offset_m, map_clearance_m=args.map_clearance)
