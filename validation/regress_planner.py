@@ -55,7 +55,8 @@ class WallDistanceField:
         img = np.array(Image.open(str(map_dir / "Spa_map.png")).convert("L"))
         self.H, self.W = img.shape
         # distance_transform_edt on free-space mask, scaled to metres
-        self.dist = distance_transform_edt(img >= 200) * self.resolution
+        self.free = img >= 200
+        self.dist = distance_transform_edt(self.free) * self.resolution
 
     def query(self, x, y):
         # type: (np.ndarray, np.ndarray) -> np.ndarray
@@ -66,6 +67,40 @@ class WallDistanceField:
         col = (x - self.ox) / self.resolution
         coords = np.vstack([row, col])
         return map_coordinates(self.dist, coords, order=1, mode="nearest")
+
+    def precise_point(self, x, y, K=8, R=30):
+        # type: (float, float, int, int) -> float
+        """Sub-pixel distance from (x, y) to the nearest occupied pixel area.
+        The free mask around the point is upsampled K times, so the half-pixel
+        bias of the pixel-centre EDT used by query() disappears.
+        Returns NaN if the point is outside the map or no wall is inside the window."""
+        res = self.resolution
+        c = int(np.floor((x - self.ox) / res))
+        r = int(np.floor(self.H - (y - self.oy) / res))
+        r0, r1 = max(r - R, 0), min(r + R + 1, self.H)
+        c0, c1 = max(c - R, 0), min(c + R + 1, self.W)
+        if r1 <= r0 or c1 <= c0:
+            return float("nan")
+        up = np.kron(self.free[r0:r1, c0:c1], np.ones((K, K), dtype=bool))
+        if up.all():
+            return float("nan")
+        du = distance_transform_edt(up) * (res / K)
+        row = ((self.H - (y - self.oy) / res) - r0) * K - 0.5
+        col = (((x - self.ox) / res) - c0) * K - 0.5
+        return float(map_coordinates(du, [[row], [col]], order=1, mode="nearest")[0])
+
+    def refine(self, x, y, thresh=0.65):
+        # type: (np.ndarray, np.ndarray, float) -> np.ndarray
+        """query() values, with the sub-pixel value used wherever the coarse
+        value is below thresh (far from walls the coarse value is kept)."""
+        x = np.atleast_1d(np.asarray(x, dtype=np.float64))
+        y = np.atleast_1d(np.asarray(y, dtype=np.float64))
+        out = self.query(x, y).copy()
+        for i in np.where(out < thresh)[0]:
+            p = self.precise_point(float(x[i]), float(y[i]))
+            if p == p:
+                out[i] = p
+        return out
 
 
 # =====================================================================
@@ -81,10 +116,13 @@ def analyse_planned_line(csv_path, wdf):
     kappa = df["kappa"].values
     N = len(df)
 
-    # Wall distances
-    wall_d = wdf.query(x, y)
+    # Wall distances: coarse (pixel-centre EDT) and precise (sub-pixel)
+    wall_coarse = wdf.query(x, y)
+    wall_d = wdf.refine(x, y, thresh=0.65)
     min_wall = float(np.min(wall_d))
     min_wall_wp = int(np.argmin(wall_d))
+    min_wall_coarse = float(np.min(wall_coarse))
+    min_wall_coarse_wp = int(np.argmin(wall_coarse))
 
     # Friction violation count: v^2 * |kappa| > mu * g
     lat_accel = v ** 2 * np.abs(kappa)
@@ -109,6 +147,8 @@ def analyse_planned_line(csv_path, wdf):
         "n_waypoints": N,
         "min_wall_dist": round(min_wall, 4),
         "min_wall_wp": min_wall_wp,
+        "min_wall_dist_coarse": round(min_wall_coarse, 4),
+        "min_wall_coarse_wp": min_wall_coarse_wp,
         "n_friction_violations": n_friction_violations,
         "est_lap_time_s": round(lap_time_est, 2),
         "critical_zones": worst_6,
@@ -208,7 +248,10 @@ def analyse_drive_log(log_path, wdf, planned_wall_d):
         return {"error": "missing columns: " + str(need - set(df.columns))}
 
     # ── Min wall distance of car centre ──
-    car_wall_d = wdf.query(df["x"].values, df["y"].values)
+    car_x = df["x"].values
+    car_y = df["y"].values
+    car_wall_coarse = wdf.query(car_x, car_y)
+    car_wall_d = wdf.refine(car_x, car_y, thresh=float(np.min(car_wall_coarse)) + 0.15)
     min_wall_idx = int(np.argmin(car_wall_d))
     min_wall = float(car_wall_d[min_wall_idx])
     closest_wp_at_min = int(df["closest_idx"].iloc[min_wall_idx])
@@ -229,6 +272,7 @@ def analyse_drive_log(log_path, wdf, planned_wall_d):
 
     return {
         "min_wall_dist": round(min_wall, 3),
+        "min_wall_dist_coarse": round(float(np.min(car_wall_coarse)), 3),
         "min_wall_wp": closest_wp_at_min,
         "planned_dist_at_wp": round(planned_at_wp, 3),
         "max_lat_accel": round(max_lat_accel, 1),
@@ -248,7 +292,8 @@ def print_summary(planned, drive_results, scales):
     # Planned line stats
     print("\n── Planned Raceline ──")
     print(f"  Waypoints          : {planned['n_waypoints']}")
-    print(f"  Min wall distance  : {planned['min_wall_dist']:.4f} m  @ wp {planned['min_wall_wp']}")
+    print(f"  Min wall (precise) : {planned['min_wall_dist']:.4f} m  @ wp {planned['min_wall_wp']}")
+    print(f"  Min wall (coarse)  : {planned['min_wall_dist_coarse']:.4f} m  @ wp {planned['min_wall_coarse_wp']}  (pixel-centre EDT, for reference)")
     print(f"  Friction violations: {planned['n_friction_violations']}  (v²|κ| > μg = {MU_G:.2f})")
     print(f"  Est. lap time      : {planned['est_lap_time_s']:.2f} s")
     if planned["critical_zones"]:
@@ -429,7 +474,7 @@ def main():
 
     # Pre-compute planned wall distances for cross-referencing with drive logs
     df_plan = pd.read_csv(str(raceline_csv))
-    planned_wall_d = wdf.query(df_plan["x_opt"].values, df_plan["y_opt"].values)
+    planned_wall_d = wdf.refine(df_plan["x_opt"].values, df_plan["y_opt"].values, thresh=0.65)
 
     # ── Step 4: drive tests ──
     drive_results = {}  # type: Dict[float, Dict[str, Any]]
