@@ -1,0 +1,6 @@
+run,offset_m,yaw_deg,status,sim_time_s,max_abs_cte_m,min_wall_precise_m,log_path
+0,0.0,0.0,OK,93.92,0.135,0.382,results/run_s1.0_k0.15_vw5_fs0.9_20261126_140214.csv
+1,0.0411,-2.302,OK,93.92,0.138,0.3833,results/run_s1.0_k0.15_vw5_fs0.9_20261126_140221.csv
+2,-0.1377,-4.835,OK,93.92,0.142,0.3242,results/run_s1.0_k0.15_vw5_fs0.9_20261126_140228.csv
+3,0.094,4.128,OK,93.92,0.134,0.3823,results/run_s1.0_k0.15_vw5_fs0.9_20261126_140232.csv
+4,0.032,2.295,OK,93.92,0.136,0.3806,results/run_s1.0_k0.15_vw5_fs0.9_20261126_140240.csv

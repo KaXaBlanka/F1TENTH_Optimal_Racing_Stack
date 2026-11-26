@@ -291,6 +291,10 @@ def main():
                         help=f"Exponential smoothing coefficient of speed command (default {SPEED_SMOOTHING})")
     parser.add_argument("--fric-preview", type=float, default=FRIC_PREVIEW,
                         help=f"Look-ahead distance for friction cap in meters (default {FRIC_PREVIEW})")
+    parser.add_argument("--spawn-offset", type=float, default=0.0,
+                        help="Lateral offset of spawn pose in metres, positive = left of heading (default 0.0)")
+    parser.add_argument("--spawn-yaw-deg", type=float, default=0.0,
+                        help="Heading offset added to spawn yaw in degrees (default 0.0)")
     args = parser.parse_args()
 
     SPEED_SCALE = args.speed_scale
@@ -310,6 +314,8 @@ def main():
     print(f"  k-lookahead={K_LOOKAHEAD}  l-min={L_MIN}  ld-max={LD_MAX}  "
           f"kappa-ld-gain={KAPPA_LD_GAIN}  ld-floor={LD_FLOOR}  fric-safety={FRIC_SAFETY}")
     print(f"  v-window-pts={V_WINDOW_PTS}  speed-smoothing={SPEED_SMOOTHING}  fric-preview={FRIC_PREVIEW}")
+    if args.spawn_offset != 0.0 or args.spawn_yaw_deg != 0.0:
+        print(f"  spawn-offset={args.spawn_offset} m  spawn-yaw-deg={args.spawn_yaw_deg} deg")
     print("=" * 60)
 
     # ── Load raceline ──
@@ -339,6 +345,11 @@ def main():
     dx_yaw = np.mean(waypoints[1:n_pts_yaw, 0] - waypoints[0:n_pts_yaw - 1, 0])
     dy_yaw = np.mean(waypoints[1:n_pts_yaw, 1] - waypoints[0:n_pts_yaw - 1, 1])
     start_yaw = math.atan2(dy_yaw, dx_yaw)
+    if args.spawn_offset != 0.0:
+        start_x -= math.sin(start_yaw) * args.spawn_offset
+        start_y += math.cos(start_yaw) * args.spawn_offset
+    if args.spawn_yaw_deg != 0.0:
+        start_yaw += math.radians(args.spawn_yaw_deg)
     initial_pose = np.array([[start_x, start_y, start_yaw]])
 
     obs, step_reward, done, info = env.reset(initial_pose)
