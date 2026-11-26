@@ -2,7 +2,7 @@
 
 ## 1. Project Overview
 - **Title:** Optimal Trajectory Planning and Pure Pursuit-Based Path Tracking for Autonomous Racing on the F1TENTH Platform
-- **Environment:** ROS2 / F1TENTH Gym Simulator
+- **Environment:** F1TENTH Gym Simulator
 - **Track:** Spa-Francorchamps Circuit
 - **Primary Goal:** Generate an optimal raceline (minimum curvature / velocity optimization) on the Spa-Francorchamps track and execute smooth path tracking using a Pure Pursuit controller without collisions.
 
