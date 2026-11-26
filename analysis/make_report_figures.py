@@ -157,38 +157,76 @@ def make_fig_track_lines(raceline_path, centerline_path, corners_path, map_dir, 
 
     xc_closed = np.append(xc, xc[0])
     yc_closed = np.append(yc, yc[0])
-    ax.plot(xc_closed, yc_closed, color="#7f7f7f", linewidth=1.4, linestyle="--",
+    ax.plot(xc_closed, yc_closed, color="#4d4d4d", linewidth=1.2, linestyle="-",
             label="Centreline", zorder=3)
 
     pts = np.column_stack([xr, yr])
     pts_closed = np.vstack([pts, pts[0]])
     segs = np.stack([pts_closed[:-1], pts_closed[1:]], axis=1)
-    lc = LineCollection(segs, cmap="viridis", linewidths=2.4, zorder=4)
+    lc = LineCollection(segs, cmap="viridis", linewidths=3.0, zorder=4)
     lc.set_array(vr)
     lc.set_clim(float(vr.min()), float(vr.max()))
     ax.add_collection(lc)
     cbar = fig.colorbar(lc, ax=ax, shrink=0.82, pad=0.02)
     cbar.set_label("Target Speed v_target [m/s]", fontsize=10)
-    ax.plot([], [], color=plt.cm.viridis(0.75), linewidth=2.4, label="Optimal Raceline")
+    ax.plot([], [], color=plt.cm.viridis(0.75), linewidth=3.0, label="Optimal Raceline")
 
     ax.plot(xr[0], yr[0], marker="*", color="red", markersize=12, zorder=6, label="Start (row 0)")
 
+    corner_pts = []
     for _, row in df_corn.iterrows():
         idx = int(row["apex_row"]) % len(xr)
-        cid = str(row["corner_id"])
-        ax.plot(xr[idx], yr[idx], "o", color="white", markeredgecolor="black",
+        corner_pts.append((str(row["corner_id"]), float(xr[idx]), float(yr[idx])))
+
+    offsets = [[0.0, 0.0] for _ in corner_pts]
+    has_leader = [False] * len(corner_pts)
+    for i in range(len(corner_pts)):
+        for j in range(i + 1, len(corner_pts)):
+            dx = corner_pts[j][1] - corner_pts[i][1]
+            dy = corner_pts[j][2] - corner_pts[i][2]
+            dist = float(np.hypot(dx, dy))
+            if dist < 6.0:
+                if dist > 1e-6:
+                    ux, uy = dx / dist, dy / dist
+                else:
+                    ux, uy = 1.0, 0.0
+                offsets[i][0] -= 2.5 * ux
+                offsets[i][1] -= 2.5 * uy
+                offsets[j][0] += 2.5 * ux
+                offsets[j][1] += 2.5 * uy
+                has_leader[i] = True
+                has_leader[j] = True
+
+    for i, (cid, cx, cy) in enumerate(corner_pts):
+        ax.plot(cx, cy, "o", color="white", markeredgecolor="black",
                 markersize=4.5, zorder=5)
-        ax.annotate(
-            cid,
-            xy=(xr[idx], yr[idx]),
-            xytext=(4, 4),
-            textcoords="offset points",
-            fontsize=8,
-            fontweight="bold",
-            color="black",
-            bbox=dict(boxstyle="round,pad=0.15", facecolor="white", edgecolor="none", alpha=0.75),
-            zorder=7,
-        )
+        if has_leader[i]:
+            ax.annotate(
+                cid,
+                xy=(cx, cy),
+                xytext=(cx + offsets[i][0], cy + offsets[i][1]),
+                textcoords="data",
+                fontsize=8,
+                fontweight="bold",
+                color="black",
+                ha="center",
+                va="center",
+                arrowprops=dict(arrowstyle="-", color="black", lw=0.7),
+                bbox=dict(boxstyle="round,pad=0.15", facecolor="white", edgecolor="none", alpha=0.8),
+                zorder=7,
+            )
+        else:
+            ax.annotate(
+                cid,
+                xy=(cx, cy),
+                xytext=(4, 4),
+                textcoords="offset points",
+                fontsize=8,
+                fontweight="bold",
+                color="black",
+                bbox=dict(boxstyle="round,pad=0.15", facecolor="white", edgecolor="none", alpha=0.75),
+                zorder=7,
+            )
 
     ax.set_xlim(xmin, xmax)
     ax.set_ylim(ymin, ymax)
@@ -196,9 +234,9 @@ def make_fig_track_lines(raceline_path, centerline_path, corners_path, map_dir, 
     ax.set_title("Spa-Francorchamps: Optimal Raceline vs Centreline", fontsize=12)
     ax.set_xlabel("X [m]", fontsize=10)
     ax.set_ylabel("Y [m]", fontsize=10)
-    ax.legend(loc="upper right", fontsize=9)
+    ax.legend(loc="upper left", bbox_to_anchor=(0.0, -0.09), ncol=3, fontsize=9, frameon=True)
     fig.tight_layout()
-    fig.savefig(str(out_path), dpi=200)
+    fig.savefig(str(out_path), dpi=200, bbox_inches="tight")
     plt.close(fig)
 
 
@@ -293,22 +331,24 @@ def make_fig_laptime_by_scale(runs, out_path):
     bars_r = ax.bar(x - width / 2, race_vals, width, label="Optimal Raceline", color="#1f77b4")
     bars_c = ax.bar(x + width / 2, cent_vals, width, label="Centreline Baseline", color="#7f7f7f")
 
+    finite_vals = [v for v in race_vals + cent_vals if np.isfinite(v)]
+    max_h = max(finite_vals) if finite_vals else 1.0
+
     for bar in list(bars_r) + list(bars_c):
         h = bar.get_height()
         if np.isfinite(h):
-            ax.text(bar.get_x() + bar.get_width() / 2.0, h + 0.5,
+            ax.text(bar.get_x() + bar.get_width() / 2.0, h + 0.012 * max_h,
                     "{:.2f} s".format(h), ha="center", va="bottom", fontsize=8.5)
 
     for i, (rt, ct) in enumerate(zip(race_vals, cent_vals)):
         if np.isfinite(rt) and np.isfinite(ct) and ct > 0:
             pct = (rt - ct) / ct * 100.0
-            top = max(rt, ct) + 3.2
-            ax.text(x[i], top, "{:+.1f}%".format(pct),
+            top = max(rt, ct) + 0.065 * max_h
+            ax.text(x[i], top, "{:+.1f} %".format(pct),
                     ha="center", va="bottom", fontsize=9, fontweight="bold", color="#222222")
 
-    finite_vals = [v for v in race_vals + cent_vals if np.isfinite(v)]
     if finite_vals:
-        ax.set_ylim(0, max(finite_vals) * 1.15)
+        ax.set_ylim(0, max_h * 1.18)
 
     ax.set_xticks(x)
     ax.set_xticklabels(["Scale {}".format(s) for s in scales], fontsize=10)
@@ -342,9 +382,9 @@ def make_fig_wall_clearance(runs, out_path):
     ax.set_xlabel("Arc Length [m]", fontsize=10)
     ax.set_ylabel("Wall Distance [m]", fontsize=10)
     ax.grid(True, alpha=0.3)
-    ax.legend(loc="upper right", fontsize=9)
-    fig.tight_layout()
-    fig.savefig(str(out_path), dpi=200)
+    ax.legend(loc="upper center", bbox_to_anchor=(0.5, -0.15), ncol=4, fontsize=9, frameon=True)
+    fig.tight_layout(rect=[0.0, 0.08, 1.0, 1.0])
+    fig.savefig(str(out_path), dpi=200, bbox_inches="tight")
     plt.close(fig)
 
 
