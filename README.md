@@ -59,3 +59,5 @@ python3 analysis/make_report_figures.py \
 - **Scaled single-track scope:** All results are evaluated on a single **scaled-down Spa-Francorchamps track layout** (not real-world scale).
 - **Standing-start single-lap metrics:** Logged runs measure a single lap starting from standstill (`v = 0` at row 0) rather than flying-lap steady-state pacing.
 
+
+**Planner scope.** The controller and the corner detector contain no track-specific constants. The planner (`planning/raceline_opt.py`) and the track recentering script (`planning/fix_track_recenter.py`) still contain Spa-specific rules (corner margins, speed rules and waypoint indices), so porting to another track requires adapting them. Wall clearance is enforced against the occupancy map (`Src/Map/Spa_map.png`), so a map of the new track is required.
