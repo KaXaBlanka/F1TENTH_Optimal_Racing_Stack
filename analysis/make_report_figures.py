@@ -85,11 +85,15 @@ def load_runs(run_specs, wdf):
         line, scale = split_run_name(name)
         s = compute_arc_length(df["x"].values, df["y"].values)
         wall_d = wdf.refine(df["x"].values, df["y"].values)
+        wall_coarse = wdf.query(df["x"].values, df["y"].values)
+        wall_d_min = wdf.refine(
+            df["x"].values, df["y"].values, thresh=float(np.min(wall_coarse)) + 0.15
+        )
         acte = np.abs(df["cte_signed"].values)
         lap_time = float(df["sim_t"].iloc[-1])
         max_lat = compute_max_lat_accel(df)
         sign_changes, mean_rate = compute_steering_metrics(df)
-        min_wall = float(np.min(wall_d))
+        min_wall = float(np.min(wall_d_min))
 
         runs[name] = {
             "name": name,
