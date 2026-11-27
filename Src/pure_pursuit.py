@@ -15,6 +15,7 @@ import time
 import math
 import csv
 import os
+import sys
 import argparse
 import collections
 import datetime
@@ -295,7 +296,15 @@ def main():
                         help="Lateral offset of spawn pose in metres, positive = left of heading (default 0.0)")
     parser.add_argument("--spawn-yaw-deg", type=float, default=0.0,
                         help="Heading offset added to spawn yaw in degrees (default 0.0)")
+    rec_group = parser.add_mutually_exclusive_group()
+    rec_group.add_argument("--record", dest="record", action="store_true", default=None,
+                           help="Record run bundle under results/runs/ (default: ON when interactive)")
+    rec_group.add_argument("--no-record", dest="record", action="store_false",
+                           help="Disable run bundle recording (default: OFF when --headless)")
     args = parser.parse_args()
+
+    should_record = (not args.headless) if args.record is None else args.record
+    write_full_log = args.log_all or should_record
 
     SPEED_SCALE = args.speed_scale
     K_LOOKAHEAD = args.k_lookahead
@@ -421,13 +430,14 @@ def main():
         return path
 
     def _flush_run_log():
-        nonlocal run_log_written
-        if args.log_all and not run_log_written:
+        nonlocal run_log_written, full_log_path
+        if write_full_log and not run_log_written:
             path = _write_csv("run", full_run_log)
             print(f"   Full run log   : {path}")
             run_log_written = True
+            full_log_path = path
             return path
-        return None
+        return full_log_path
 
     def _print_stop_diagnostics(reason, closest_idx, current_speed_cmd,
                                 current_vel, cte_s, collision_flag, pose_x,
@@ -445,6 +455,9 @@ def main():
         crash_path = _write_csv("crash", crash_buffer)
         print(f"   Crash log      : {crash_path}")
         _flush_run_log()
+
+    run_status = "CRASH"
+    full_log_path = None
 
     try:
         while True:
@@ -566,7 +579,7 @@ def main():
                 f"{cte_s:.5f}"
             )
             crash_buffer.append(log_row)
-            if args.log_all:
+            if write_full_log:
                 full_run_log.append(log_row)
 
             collision_flag = bool(info.get('collisions', [False])[0])
@@ -613,8 +626,9 @@ def main():
                 lap_speeds.clear()
                 lap_ctes.clear()
                 if laps_completed >= args.laps:
+                    run_status = "OK"
                     print(f"\n✅ Completed {args.laps} lap(s). Exiting cleanly.")
-                    _flush_run_log()
+                    full_log_path = _flush_run_log() or full_log_path
                     break
 
             # ── Periodic status log ──
@@ -632,9 +646,35 @@ def main():
 
     except KeyboardInterrupt:
         print(f"\n\n⏹ Stopped by user (step {step_count})")
-        _flush_run_log()
+        full_log_path = _flush_run_log() or full_log_path
 
-    _flush_run_log()
+    full_log_path = _flush_run_log() or full_log_path
+
+    if should_record and full_log_path:
+        try:
+            _analysis_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "analysis")
+            if _analysis_dir not in sys.path:
+                sys.path.insert(0, _analysis_dir)
+            import run_recorder
+            rec_args = vars(args).copy()
+            rec_args.update({
+                "WHEELBASE": WHEELBASE,
+                "MAX_STEERING": MAX_STEERING,
+                "V_CMD_FLOOR": V_CMD_FLOOR,
+                "V_STALL": V_STALL,
+                "STEER_ATTEN_THRESHOLD": STEER_ATTEN_THRESHOLD,
+                "STEER_SPEED_ATTEN": STEER_SPEED_ATTEN,
+                "STEER_HOLD": STEER_HOLD,
+                "CTE_HOLD_THRESHOLD": CTE_HOLD_THRESHOLD,
+                "CTE_SPEED_CAP_FACTOR": CTE_SPEED_CAP_FACTOR,
+                "A_LAUNCH": A_LAUNCH,
+                "DT": DT,
+            })
+            run_dir = run_recorder.save_run(full_log_path, rec_args, args.ref, run_status)
+            if run_dir:
+                print(f"   Recorded run   : {run_dir}")
+        except Exception as e:
+            print(f"WARNING: run_recorder failed: {e}")
 
     env.close()
     print("Environment closed.")
