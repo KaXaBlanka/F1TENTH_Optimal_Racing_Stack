@@ -61,3 +61,5 @@ python3 analysis/make_report_figures.py \
 
 
 **Planner scope.** The controller and the corner detector contain no track-specific constants. The planner (`planning/raceline_opt.py`) and the track recentering script (`planning/fix_track_recenter.py`) still contain Spa-specific rules (corner margins, speed rules and waypoint indices), so porting to another track requires adapting them. Wall clearance is enforced against the occupancy map (`Src/Map/Spa_map.png`), so a map of the new track is required.
+
+**Speed extension (optional).** A faster variant of the raceline can be generated with `python3 planning/raceline_opt.py --v-max 8.5 --a-max-accel 8 --a-max-brake 9 --out Src/Map/fast_raceline.csv` and driven with `python3 Src/pure_pursuit.py --ref Src/Map/fast_raceline.csv --fric-safety 0.95`. It lowers the 1.0-scale lap time by about 2 s but leaves almost no margin to the 0.15 m max CTE limit; the default `optimal_raceline.csv` remains the validated result.
