@@ -19,6 +19,7 @@ Author: Tuğrul Kalaycıoğlu — F1TENTH Capstone Project
 """
 
 import argparse
+from pathlib import Path
 import sys
 import numpy as np
 import pandas as pd
@@ -1001,7 +1002,8 @@ def estimate_lap_time(v_profile, ds):
     return np.sum(dt)
 
 
-def main(start_offset_m=START_OFFSET_M, map_clearance_m=MAP_CLEARANCE_M):
+def main(start_offset_m=START_OFFSET_M, map_clearance_m=MAP_CLEARANCE_M,
+         out_path='Src/Map/optimal_raceline.csv', plot_out_path='Src/Map/raceline_analysis.png'):
     print("=" * 60)
     print("F1TENTH Minimum Curvature Raceline Optimizer")
     print("Track: Spa-Francorchamps | Vehicle: F1TENTH")
@@ -1646,7 +1648,8 @@ def main(start_offset_m=START_OFFSET_M, map_clearance_m=MAP_CLEARANCE_M):
         'kappa': kappa_save
     })
     
-    output_path = 'Src/Map/optimal_raceline.csv'
+    output_path = out_path
+    Path(output_path).parent.mkdir(parents=True, exist_ok=True)
     df_opt.to_csv(output_path, index=False)
     print(f"  ✓ Saved to '{output_path}'")
     print(f"  → Columns: x_opt, y_opt, v_target, kappa")
@@ -1722,8 +1725,9 @@ def main(start_offset_m=START_OFFSET_M, map_clearance_m=MAP_CLEARANCE_M):
     ax2.grid(True, alpha=0.3)
     
     plt.tight_layout()
-    plt.savefig('Src/Map/raceline_analysis.png', dpi=200, bbox_inches='tight')
-    print("  ✓ Presentation plot saved to 'Src/Map/raceline_analysis.png'")
+    Path(plot_out_path).parent.mkdir(parents=True, exist_ok=True)
+    plt.savefig(plot_out_path, dpi=200, bbox_inches='tight')
+    print(f"  ✓ Presentation plot saved to '{plot_out_path}'")
     plt.close()
     
     print("\n" + "=" * 60)
@@ -1747,5 +1751,58 @@ if __name__ == '__main__':
         default=MAP_CLEARANCE_M,
         help=f"Min distance to the real map wall in metres, 0 disables (default: {MAP_CLEARANCE_M})",
     )
+    parser.add_argument(
+        "--v-max",
+        type=float,
+        default=V_MAX,
+        help=f"Maximum allowed speed [m/s] (default: {V_MAX})",
+    )
+    parser.add_argument(
+        "--a-max-accel",
+        type=float,
+        default=A_MAX_ACCEL,
+        help=f"Maximum longitudinal acceleration [m/s²] (default: {A_MAX_ACCEL})",
+    )
+    parser.add_argument(
+        "--a-max-brake",
+        type=float,
+        default=A_MAX_BRAKE,
+        help=f"Maximum braking deceleration [m/s²] (default: {A_MAX_BRAKE})",
+    )
+    parser.add_argument(
+        "--out",
+        type=str,
+        default="Src/Map/optimal_raceline.csv",
+        help="Output raceline CSV path (default: Src/Map/optimal_raceline.csv)",
+    )
+    parser.add_argument(
+        "--plot-out",
+        type=str,
+        default=None,
+        help="Output analysis plot path (default: Src/Map/raceline_analysis.png)",
+    )
     args = parser.parse_args()
-    main(start_offset_m=args.start_offset_m, map_clearance_m=args.map_clearance)
+
+    _default_v_max, _default_a_accel, _default_a_brake = V_MAX, A_MAX_ACCEL, A_MAX_BRAKE
+    V_MAX = args.v_max
+    A_MAX_ACCEL = args.a_max_accel
+    A_MAX_BRAKE = args.a_max_brake
+    if (V_MAX != _default_v_max or A_MAX_ACCEL != _default_a_accel
+            or A_MAX_BRAKE != _default_a_brake):
+        print(f"[CLI overrides] V_MAX={V_MAX} m/s  A_MAX_ACCEL={A_MAX_ACCEL} m/s²  "
+              f"A_MAX_BRAKE={A_MAX_BRAKE} m/s²")
+
+    if args.plot_out is not None:
+        plot_out = args.plot_out
+    elif args.out == "Src/Map/optimal_raceline.csv":
+        plot_out = "Src/Map/raceline_analysis.png"
+    else:
+        out_p = Path(args.out)
+        plot_out = str(out_p.with_name(out_p.stem + "_analysis.png"))
+
+    main(
+        start_offset_m=args.start_offset_m,
+        map_clearance_m=args.map_clearance,
+        out_path=args.out,
+        plot_out_path=plot_out,
+    )
