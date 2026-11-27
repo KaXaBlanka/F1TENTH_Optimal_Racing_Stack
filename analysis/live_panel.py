@@ -1,0 +1,274 @@
+"""
+Live telemetry panel process for interactive Pure Pursuit runs (macOS / Python 3.9).
+"""
+
+import collections
+import math
+import multiprocessing
+from pathlib import Path
+from queue import Empty
+import sys
+from typing import Any, Deque, Dict, Optional, Tuple
+
+import numpy as np
+import pandas as pd
+from PIL import Image
+import yaml
+
+_ROOT = Path(__file__).resolve().parent.parent
+
+
+def _panel_worker(ref_csv, scale, queue):
+    # type: (str, float, Any) -> None
+    import matplotlib
+    for backend in ("MacOSX", "TkAgg"):
+        try:
+            matplotlib.use(backend, force=True)
+            import matplotlib.pyplot as plt
+            from matplotlib.collections import LineCollection
+            break
+        except Exception:
+            continue
+    else:
+        return
+
+    validation_dir = str(_ROOT / "validation")
+    if validation_dir not in sys.path:
+        sys.path.insert(0, validation_dir)
+    from regress_planner import WallDistanceField
+
+    df_ref = pd.read_csv(str(ref_csv))
+    xr = df_ref["x_opt"].values
+    yr = df_ref["y_opt"].values
+    vr = df_ref["v_target"].values
+    N = len(xr)
+    vmax = max(float(np.max(vr)) * float(scale) * 1.1, 2.0)
+
+    map_dir = _ROOT / "Src" / "Map"
+    wdf = WallDistanceField(map_dir)
+    with open(str(map_dir / "Spa_map.yaml"), "r") as f:
+        meta = yaml.safe_load(f)
+    res = float(meta["resolution"])
+    ox, oy = float(meta["origin"][0]), float(meta["origin"][1])
+    img = np.array(Image.open(str(map_dir / "Spa_map.png")).convert("L"))
+    H, W = img.shape
+
+    xmin = float(xr.min()) - 5.0
+    xmax = float(xr.max()) + 5.0
+    ymin = float(yr.min()) - 5.0
+    ymax = float(yr.max()) + 5.0
+    c0 = max(0, int(np.floor((xmin - ox) / res)))
+    c1 = min(W, int(np.ceil((xmax - ox) / res)))
+    r0 = max(0, int(np.floor(H - (ymax - oy) / res)))
+    r1 = min(H, int(np.ceil(H - (ymin - oy) / res)))
+    crop = img[r0:r1, c0:c1]
+    extent = [
+        ox + c0 * res,
+        ox + c1 * res,
+        oy + (H - r1) * res,
+        oy + (H - r0) * res,
+    ]
+
+    fig = plt.figure(figsize=(14, 8))
+    try:
+        fig.canvas.manager.set_window_title("F1TENTH live telemetry")
+    except Exception:
+        pass
+
+    gs = fig.add_gridspec(2, 3, hspace=0.32, wspace=0.28)
+    ax_text = fig.add_subplot(gs[0, 0])
+    ax_map = fig.add_subplot(gs[0, 1:3])
+    ax_v = fig.add_subplot(gs[1, 0])
+    ax_cte = fig.add_subplot(gs[1, 1])
+    ax_steer = fig.add_subplot(gs[1, 2])
+
+    # (a) Text block
+    ax_text.axis("off")
+    text_artist = ax_text.text(
+        0.02, 0.98, "Waiting for telemetry...",
+        va="top", ha="left", fontsize=11, family="monospace",
+        transform=ax_text.transAxes,
+    )
+
+    # (b) Track map
+    ax_map.imshow(crop, cmap="gray", origin="upper", extent=extent, alpha=0.85, zorder=1)
+    ax_map.plot(np.append(xr, xr[0]), np.append(yr, yr[0]),
+                color="#7f7f7f", lw=1.0, zorder=2, label="Raceline")
+    trail_lc = LineCollection([], cmap="viridis", linewidths=2.5, zorder=4)
+    trail_lc.set_clim(0.0, vmax)
+    ax_map.add_collection(trail_lc)
+    car_dot, = ax_map.plot([], [], "ro", markersize=7, zorder=5, label="Car")
+    ax_map.set_xlim(xmin, xmax)
+    ax_map.set_ylim(ymin, ymax)
+    ax_map.set_aspect("equal")
+    ax_map.set_title("Track Map & 15 s Speed Trail")
+    ax_map.set_xlabel("X [m]")
+    ax_map.set_ylabel("Y [m]")
+
+    # (c) Rolling 20 s plots
+    line_vt, = ax_v.plot([], [], "--", color="#ff7f0e", lw=1.2, label="v_target")
+    line_v, = ax_v.plot([], [], color="#2ca02c", lw=1.4, label="v")
+    ax_v.set_title("Speed (20 s window)")
+    ax_v.set_xlabel("Time [s]")
+    ax_v.set_ylabel("Speed [m/s]")
+    ax_v.set_ylim(0.0, vmax)
+    ax_v.grid(True, alpha=0.3)
+    ax_v.legend(loc="upper left", fontsize=8)
+
+    line_cte, = ax_cte.plot([], [], color="#1f77b4", lw=1.3)
+    ax_cte.axhline(0.0, color="black", ls="--", lw=0.8, alpha=0.5)
+    ax_cte.set_title("Signed CTE (20 s window)")
+    ax_cte.set_xlabel("Time [s]")
+    ax_cte.set_ylabel("CTE [m]")
+    ax_cte.set_ylim(-0.35, 0.35)
+    ax_cte.grid(True, alpha=0.3)
+
+    line_delta, = ax_steer.plot([], [], color="#9467bd", lw=1.3)
+    ax_steer.axhline(0.0, color="black", ls="--", lw=0.8, alpha=0.5)
+    ax_steer.set_title("Steering Angle (20 s window)")
+    ax_steer.set_xlabel("Time [s]")
+    ax_steer.set_ylabel("delta [deg]")
+    ax_steer.set_ylim(-26.0, 26.0)
+    ax_steer.grid(True, alpha=0.3)
+
+    history = collections.deque()  # type: Deque[Dict[str, float]]
+    state = {"status": "RUNNING", "summary": ""}
+
+    def _on_key(event):
+        if event.key == "q":
+            plt.close(fig)
+
+    fig.canvas.mpl_connect("key_press_event", _on_key)
+
+    def _on_timer():
+        updated = False
+        while True:
+            try:
+                msg = queue.get_nowait()
+            except Empty:
+                break
+            except Exception:
+                break
+            updated = True
+            if msg.get("__final__"):
+                state["status"] = str(msg.get("status", "DONE"))
+                state["summary"] = str(msg.get("summary", ""))
+            else:
+                history.append(msg)
+
+        if not updated or not history:
+            return
+
+        latest = history[-1]
+        t_now = float(latest["sim_t"])
+        while history and (t_now - float(history[0]["sim_t"])) > 20.0:
+            history.popleft()
+
+        ts = np.array([h["sim_t"] for h in history], dtype=float)
+        xs = np.array([h["x"] for h in history], dtype=float)
+        ys = np.array([h["y"] for h in history], dtype=float)
+        vs = np.array([h["v"] for h in history], dtype=float)
+        vts = np.array([h["v_target"] for h in history], dtype=float)
+        ctes = np.array([h["cte"] for h in history], dtype=float)
+        deltas_deg = np.degrees(np.array([h["delta"] for h in history], dtype=float))
+
+        wall_d = float(wdf.query([latest["x"]], [latest["y"]])[0])
+        prog_pct = 100.0 * float(latest["closest_idx"]) / max(1, N)
+
+        status_line = state["status"]
+        if state["summary"]:
+            status_line = "{} ({})".format(status_line, state["summary"])
+
+        text_artist.set_text(
+            "Status   : {}\n"
+            "Lap time : {:.2f} s\n"
+            "Speed    : {:.2f} / {:.2f} m/s\n"
+            "Scale    : {:.2f}\n"
+            "Progress : {:.1f}% ({}/{})\n"
+            "CTE      : {:+.3f} m\n"
+            "Steering : {:+.1f} deg\n"
+            "Wall dist: {:.3f} m".format(
+                status_line,
+                t_now,
+                float(latest["v"]),
+                float(latest["v_target"]),
+                float(scale),
+                prog_pct,
+                int(latest["closest_idx"]),
+                N,
+                float(latest["cte"]),
+                math.degrees(float(latest["delta"])),
+                wall_d,
+            )
+        )
+
+        # 15 s speed-colored trail
+        mask15 = (t_now - ts) <= 15.0
+        tx, ty, tv = xs[mask15], ys[mask15], vs[mask15]
+        if len(tx) >= 2:
+            pts = np.column_stack([tx, ty])
+            segs = np.stack([pts[:-1], pts[1:]], axis=1)
+            trail_lc.set_segments(segs)
+            trail_lc.set_array(tv[:-1])
+        car_dot.set_data([latest["x"]], [latest["y"]])
+
+        # Rolling 20 s plots
+        t_lo = max(0.0, t_now - 20.0)
+        t_hi = max(20.0, t_now)
+        line_v.set_data(ts, vs)
+        line_vt.set_data(ts, vts)
+        ax_v.set_xlim(t_lo, t_hi)
+
+        line_cte.set_data(ts, ctes)
+        ax_cte.set_xlim(t_lo, t_hi)
+        cte_max = max(0.35, float(np.max(np.abs(ctes))) * 1.15)
+        ax_cte.set_ylim(-cte_max, cte_max)
+
+        line_delta.set_data(ts, deltas_deg)
+        ax_steer.set_xlim(t_lo, t_hi)
+
+        try:
+            fig.canvas.draw_idle()
+        except Exception:
+            pass
+
+    timer = fig.canvas.new_timer(interval=100)
+    timer.add_callback(_on_timer)
+    timer.start()
+    plt.show()
+
+
+def start_panel(ref_csv, scale):
+    # type: (str, float) -> Tuple[Any, Any]
+    ctx = multiprocessing.get_context("spawn")
+    queue = ctx.Queue(maxsize=256)
+    proc = ctx.Process(
+        target=_panel_worker,
+        args=(str(ref_csv), float(scale), queue),
+        daemon=False,
+    )
+    proc.start()
+    return proc, queue
+
+
+def stop_panel(process, queue, final_status, summary_text):
+    # type: (Any, Any, str, str) -> None
+    if queue is None:
+        return
+    msg = {
+        "__final__": True,
+        "status": str(final_status),
+        "summary": str(summary_text),
+    }
+    try:
+        queue.put_nowait(msg)
+    except Exception:
+        try:
+            queue.get_nowait()
+        except Exception:
+            pass
+        try:
+            queue.put_nowait(msg)
+        except Exception:
+            pass
+

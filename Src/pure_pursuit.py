@@ -301,9 +301,15 @@ def main():
                            help="Record run bundle under results/runs/ (default: ON when interactive)")
     rec_group.add_argument("--no-record", dest="record", action="store_false",
                            help="Disable run bundle recording (default: OFF when --headless)")
+    panel_group = parser.add_mutually_exclusive_group()
+    panel_group.add_argument("--panel", dest="panel", action="store_true", default=None,
+                             help="Show live telemetry panel window (default: ON when interactive)")
+    panel_group.add_argument("--no-panel", dest="panel", action="store_false",
+                             help="Disable live telemetry panel window (default: OFF when --headless)")
     args = parser.parse_args()
 
     should_record = (not args.headless) if args.record is None else args.record
+    should_panel = (not args.headless) if args.panel is None else args.panel
     write_full_log = args.log_all or should_record
 
     SPEED_SCALE = args.speed_scale
@@ -458,6 +464,21 @@ def main():
 
     run_status = "CRASH"
     full_log_path = None
+    final_summary_text = ""
+
+    panel_mod = None
+    panel_proc = None
+    panel_queue = None
+    if should_panel:
+        try:
+            _analysis_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "analysis")
+            if _analysis_dir not in sys.path:
+                sys.path.insert(0, _analysis_dir)
+            import live_panel as panel_mod
+            panel_proc, panel_queue = panel_mod.start_panel(args.ref, SPEED_SCALE)
+        except Exception:
+            panel_proc = None
+            panel_queue = None
 
     try:
         while True:
@@ -582,6 +603,21 @@ def main():
             if write_full_log:
                 full_run_log.append(log_row)
 
+            if panel_queue is not None and step_count % 10 == 0:
+                try:
+                    panel_queue.put_nowait({
+                        "sim_t": sim_t,
+                        "x": float(pose_x),
+                        "y": float(pose_y),
+                        "v": float(current_vel),
+                        "v_target": float(v_targets[closest_idx] * SPEED_SCALE),
+                        "delta": float(steering),
+                        "cte": float(cte_s),
+                        "closest_idx": int(closest_idx),
+                    })
+                except Exception:
+                    pass
+
             collision_flag = bool(info.get('collisions', [False])[0])
 
             # ── Near-zero speed stall detection ──
@@ -627,6 +663,7 @@ def main():
                 lap_ctes.clear()
                 if laps_completed >= args.laps:
                     run_status = "OK"
+                    final_summary_text = f"sim_time={lap_sim_time:.2f}s, max_|CTE|={max_cte:.3f}m"
                     print(f"\n✅ Completed {args.laps} lap(s). Exiting cleanly.")
                     full_log_path = _flush_run_log() or full_log_path
                     break
@@ -649,6 +686,15 @@ def main():
         full_log_path = _flush_run_log() or full_log_path
 
     full_log_path = _flush_run_log() or full_log_path
+
+    if panel_mod is not None and panel_proc is not None and panel_queue is not None:
+        try:
+            final_status = "LAP COMPLETED" if run_status == "OK" else "CRASH"
+            if not final_summary_text:
+                final_summary_text = f"step={step_count}, sim_time={step_count * DT:.2f}s"
+            panel_mod.stop_panel(panel_proc, panel_queue, final_status, final_summary_text)
+        except Exception:
+            pass
 
     if should_record and full_log_path:
         try:
