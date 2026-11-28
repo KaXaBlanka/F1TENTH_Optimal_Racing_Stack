@@ -154,6 +154,32 @@ def save_run(log_path, args_dict, ref_path, status, runs_dir="results/runs"):
                 "steer_sign_changes": int(sign_changes),
                 "mean_abs_steer_rate_radps": round(mean_rate, 4),
             }
+            if "lap" in df.columns:
+                lap_times_s = []
+                per_lap = {}
+                prev_end_t = 0.0
+                for lap_val in sorted(df["lap"].dropna().unique()):
+                    mask = (df["lap"].values == lap_val)
+                    df_lap = df.loc[mask]
+                    if len(df_lap) == 0:
+                        continue
+                    end_t = float(df_lap["sim_t"].iloc[-1])
+                    lap_dur = end_t - prev_end_t
+                    prev_end_t = end_t
+                    lap_times_s.append(round(lap_dur, 4))
+
+                    acte_lap = np.abs(df_lap["cte_signed"].values)
+                    min_wall_lap = float(np.min(wall_d[mask])) if wall_d is not None else float("nan")
+                    max_lat_lap = compute_max_lat_accel(df_lap) if len(df_lap) >= 15 else float("nan")
+                    per_lap[str(int(lap_val))] = {
+                        "max_abs_cte_m": round(float(np.max(acte_lap)), 4),
+                        "mean_abs_cte_m": round(float(np.mean(acte_lap)), 4),
+                        "min_wall_precise_m": round(min_wall_lap, 4) if np.isfinite(min_wall_lap) else None,
+                        "max_lat_accel_mps2": round(max_lat_lap, 3) if np.isfinite(max_lat_lap) else None,
+                    }
+                summary_payload["lap_times_s"] = lap_times_s
+                summary_payload["flying_lap_time_s"] = lap_times_s[1] if len(lap_times_s) >= 2 else None
+                summary_payload["per_lap"] = per_lap
         else:
             summary_payload = {"status": str(status)}
         with open(str(run_dir / "summary.json"), "w") as f:

@@ -18,8 +18,8 @@ import yaml
 _ROOT = Path(__file__).resolve().parent.parent
 
 
-def _panel_worker(ref_csv, scale, queue):
-    # type: (str, float, Any) -> None
+def _panel_worker(ref_csv, scale, queue, laps=1):
+    # type: (str, float, Any, int) -> None
     import matplotlib
     for backend in ("MacOSX", "TkAgg"):
         try:
@@ -143,7 +143,13 @@ def _panel_worker(ref_csv, scale, queue):
     ax_steer.grid(True, alpha=0.3)
 
     history = collections.deque()  # type: Deque[Dict[str, float]]
-    state = {"status": "RUNNING", "summary": ""}
+    state = {
+        "status": "RUNNING",
+        "summary": "",
+        "lap": 1,
+        "lap_start_t": 0.0,
+        "lap1_time": None,
+    }
 
     def _on_key(event):
         if event.key == "q":
@@ -165,6 +171,12 @@ def _panel_worker(ref_csv, scale, queue):
                 state["status"] = str(msg.get("status", "DONE"))
                 state["summary"] = str(msg.get("summary", ""))
             else:
+                msg_lap = int(msg.get("lap", 1))
+                if msg_lap > state["lap"]:
+                    if state["lap"] == 1 and history:
+                        state["lap1_time"] = float(history[-1]["sim_t"]) - state["lap_start_t"]
+                    state["lap_start_t"] = float(history[-1]["sim_t"]) if history else float(msg["sim_t"])
+                    state["lap"] = msg_lap
                 history.append(msg)
 
         if not updated or not history:
@@ -194,15 +206,21 @@ def _panel_worker(ref_csv, scale, queue):
         status_artist.set_text(state["status"])
         status_artist.set_color(status_color)
 
-        lines = [
-            "Lap time : {:.2f} s".format(t_now),
+        lap_t_display = max(0.0, t_now - state["lap_start_t"]) if int(laps) > 1 else t_now
+        lines = []
+        if int(laps) > 1:
+            lines.append("Lap      : {} / {}".format(state["lap"], int(laps)))
+        lines.extend([
+            "Lap time : {:.2f} s".format(lap_t_display),
             "Speed    : {:.2f} / {:.2f} m/s".format(float(latest["v"]), float(latest["v_target"])),
             "Scale    : {:.2f}".format(float(scale)),
             "Progress : {:.1f} % ({}/{})".format(prog_pct, int(latest["closest_idx"]), N),
             "CTE      : {:+.3f} m".format(float(latest["cte"])),
             "Steering : {:+.1f} deg".format(math.degrees(float(latest["delta"]))),
             "Wall dist: {:.2f} m (approx.)".format(wall_d),
-        ]
+        ])
+        if int(laps) > 1 and state["lap1_time"] is not None:
+            lines.append("Lap 1    : {:.2f} s (standing start)".format(state["lap1_time"]))
         if state["summary"]:
             for part in state["summary"].split(",", 1):
                 lines.append(part.strip()[:34])
@@ -244,13 +262,13 @@ def _panel_worker(ref_csv, scale, queue):
     plt.show()
 
 
-def start_panel(ref_csv, scale):
-    # type: (str, float) -> Tuple[Any, Any]
+def start_panel(ref_csv, scale, laps=1):
+    # type: (str, float, int) -> Tuple[Any, Any]
     ctx = multiprocessing.get_context("spawn")
     queue = ctx.Queue(maxsize=256)
     proc = ctx.Process(
         target=_panel_worker,
-        args=(str(ref_csv), float(scale), queue),
+        args=(str(ref_csv), float(scale), queue, int(laps)),
         daemon=False,
     )
     proc.start()

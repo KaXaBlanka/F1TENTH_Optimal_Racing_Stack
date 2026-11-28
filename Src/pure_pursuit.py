@@ -392,6 +392,7 @@ def main():
     lap_start_step = 0
     lap_speeds = []
     lap_ctes = []
+    lap_times_list = []
 
     # ── Mini logger & full logger ──
     crash_buffer = collections.deque(maxlen=500)
@@ -427,10 +428,13 @@ def main():
             counter += 1
         with open(path, "w", newline="") as f:
             w = csv.writer(f)
-            w.writerow(["sim_t", "x", "y", "theta", "v", "v_cmd",
-                         "v_target", "delta", "alpha", "ld",
-                         "kappa_prev", "closest_idx", "lookahead_idx",
-                         "cte_signed"])
+            header = ["sim_t", "x", "y", "theta", "v", "v_cmd",
+                      "v_target", "delta", "alpha", "ld",
+                      "kappa_prev", "closest_idx", "lookahead_idx",
+                      "cte_signed"]
+            if args.laps == 2:
+                header.append("lap")
+            w.writerow(header)
             for row in data_rows:
                 w.writerow(row)
         return path
@@ -475,7 +479,7 @@ def main():
             if _analysis_dir not in sys.path:
                 sys.path.insert(0, _analysis_dir)
             import live_panel as panel_mod
-            panel_proc, panel_queue = panel_mod.start_panel(args.ref, SPEED_SCALE)
+            panel_proc, panel_queue = panel_mod.start_panel(args.ref, SPEED_SCALE, laps=args.laps)
         except Exception:
             panel_proc = None
             panel_queue = None
@@ -589,6 +593,7 @@ def main():
 
             # ── Logger ──
             sim_t = step_count * DT
+            current_lap_num = laps_completed + 1
             log_row = (
                 f"{sim_t:.4f}", f"{pose_x:.4f}", f"{pose_y:.4f}",
                 f"{pose_theta:.4f}", f"{current_vel:.4f}",
@@ -599,6 +604,8 @@ def main():
                 str(closest_idx), str(lookahead_idx),
                 f"{cte_s:.5f}"
             )
+            if args.laps == 2:
+                log_row = log_row + (str(current_lap_num),)
             crash_buffer.append(log_row)
             if write_full_log:
                 full_run_log.append(log_row)
@@ -614,6 +621,7 @@ def main():
                         "delta": float(steering),
                         "cte": float(cte_s),
                         "closest_idx": int(closest_idx),
+                        "lap": int(current_lap_num),
                     })
                 except Exception:
                     pass
@@ -637,36 +645,67 @@ def main():
                     steering, local_kappa, step_count)
                 break
 
-            # ── Lap detection (unwrapped progress) ──
-            delta_idx = ((closest_idx - last_lap_idx + N // 2) % N) - N // 2
-            if delta_idx > 0:          # only count forward progress
-                unwrapped += delta_idx
-            last_lap_idx = closest_idx
+            # ── Lap detection ──
+            if args.laps == 2:
+                gym_laps = int(obs['lap_counts'][0])
+                if gym_laps > laps_completed:
+                    laps_completed += 1
+                    cum_sim_time = step_count * DT
+                    lap_dur = (step_count - lap_start_step) * DT
+                    lap_times_list.append(lap_dur)
+                    mean_v = float(np.mean(lap_speeds)) if lap_speeds else 0.0
+                    max_v = float(np.max(lap_speeds)) if lap_speeds else 0.0
+                    mean_cte = float(np.mean(lap_ctes)) if lap_ctes else 0.0
+                    max_cte = float(np.max(lap_ctes)) if lap_ctes else 0.0
+                    print(f"\n🏁 LAP COMPLETED  lap={laps_completed}  "
+                          f"sim_time={cum_sim_time:.2f}s  "
+                          f"max_v={max_v:.2f}  mean_v={mean_v:.2f}  "
+                          f"max_|CTE|={max_cte:.3f}  mean_|CTE|={mean_cte:.3f}  "
+                          f"k_lookahead={K_LOOKAHEAD}  l_min={L_MIN}  ld_max={LD_MAX}  "
+                          f"kappa_ld_gain={KAPPA_LD_GAIN}  ld_floor={LD_FLOOR}  fric_safety={FRIC_SAFETY}  "
+                          f"v_window_pts={V_WINDOW_PTS}  speed_smoothing={SPEED_SMOOTHING}  fric_preview={FRIC_PREVIEW}  "
+                          f"lap_time={lap_dur:.2f}s")
+                    lap_start_step = step_count
+                    lap_speeds.clear()
+                    lap_ctes.clear()
+                    if laps_completed >= 2:
+                        t1, t2 = lap_times_list[0], lap_times_list[1]
+                        print(f"FLYING LAP  lap1_standing={t1:.2f}s  lap2_flying={t2:.2f}s  delta={t1 - t2:.2f}s")
+                        run_status = "OK"
+                        final_summary_text = f"Lap 1: {t1:.2f}s, Lap 2: {t2:.2f}s"
+                        print(f"\n✅ Completed {args.laps} lap(s). Exiting cleanly.")
+                        full_log_path = _flush_run_log() or full_log_path
+                        break
+            else:
+                delta_idx = ((closest_idx - last_lap_idx + N // 2) % N) - N // 2
+                if delta_idx > 0:          # only count forward progress
+                    unwrapped += delta_idx
+                last_lap_idx = closest_idx
 
-            if unwrapped >= N:
-                unwrapped -= N
-                laps_completed += 1
-                lap_sim_time = (step_count - lap_start_step) * DT
-                mean_v = float(np.mean(lap_speeds)) if lap_speeds else 0.0
-                max_v = float(np.max(lap_speeds)) if lap_speeds else 0.0
-                mean_cte = float(np.mean(lap_ctes)) if lap_ctes else 0.0
-                max_cte = float(np.max(lap_ctes)) if lap_ctes else 0.0
-                print(f"\n🏁 LAP COMPLETED  lap={laps_completed}  "
-                      f"sim_time={lap_sim_time:.2f}s  "
-                      f"max_v={max_v:.2f}  mean_v={mean_v:.2f}  "
-                      f"max_|CTE|={max_cte:.3f}  mean_|CTE|={mean_cte:.3f}  "
-                      f"k_lookahead={K_LOOKAHEAD}  l_min={L_MIN}  ld_max={LD_MAX}  "
-                      f"kappa_ld_gain={KAPPA_LD_GAIN}  ld_floor={LD_FLOOR}  fric_safety={FRIC_SAFETY}  "
-                      f"v_window_pts={V_WINDOW_PTS}  speed_smoothing={SPEED_SMOOTHING}  fric_preview={FRIC_PREVIEW}")
-                lap_start_step = step_count
-                lap_speeds.clear()
-                lap_ctes.clear()
-                if laps_completed >= args.laps:
-                    run_status = "OK"
-                    final_summary_text = f"sim_time={lap_sim_time:.2f}s, max_|CTE|={max_cte:.3f}m"
-                    print(f"\n✅ Completed {args.laps} lap(s). Exiting cleanly.")
-                    full_log_path = _flush_run_log() or full_log_path
-                    break
+                if unwrapped >= N:
+                    unwrapped -= N
+                    laps_completed += 1
+                    lap_sim_time = (step_count - lap_start_step) * DT
+                    mean_v = float(np.mean(lap_speeds)) if lap_speeds else 0.0
+                    max_v = float(np.max(lap_speeds)) if lap_speeds else 0.0
+                    mean_cte = float(np.mean(lap_ctes)) if lap_ctes else 0.0
+                    max_cte = float(np.max(lap_ctes)) if lap_ctes else 0.0
+                    print(f"\n🏁 LAP COMPLETED  lap={laps_completed}  "
+                          f"sim_time={lap_sim_time:.2f}s  "
+                          f"max_v={max_v:.2f}  mean_v={mean_v:.2f}  "
+                          f"max_|CTE|={max_cte:.3f}  mean_|CTE|={mean_cte:.3f}  "
+                          f"k_lookahead={K_LOOKAHEAD}  l_min={L_MIN}  ld_max={LD_MAX}  "
+                          f"kappa_ld_gain={KAPPA_LD_GAIN}  ld_floor={LD_FLOOR}  fric_safety={FRIC_SAFETY}  "
+                          f"v_window_pts={V_WINDOW_PTS}  speed_smoothing={SPEED_SMOOTHING}  fric_preview={FRIC_PREVIEW}")
+                    lap_start_step = step_count
+                    lap_speeds.clear()
+                    lap_ctes.clear()
+                    if laps_completed >= args.laps:
+                        run_status = "OK"
+                        final_summary_text = f"sim_time={lap_sim_time:.2f}s, max_|CTE|={max_cte:.3f}m"
+                        print(f"\n✅ Completed {args.laps} lap(s). Exiting cleanly.")
+                        full_log_path = _flush_run_log() or full_log_path
+                        break
 
             # ── Periodic status log ──
             if step_count % 200 == 0:
