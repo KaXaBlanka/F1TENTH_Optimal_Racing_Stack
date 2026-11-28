@@ -80,7 +80,7 @@ def main():
     norm = Normalize(vmin=vmin, vmax=vmax)
     cmap = plt.get_cmap("viridis")
 
-    fig, axes = plt.subplots(1, 2, figsize=(15, 6), sharey=True)
+    fig, axes = plt.subplots(1, 2, figsize=(16, 6.4), sharey=True, constrained_layout=False)
     ax_l, ax_r = axes
 
     for _, row in df_plot.iterrows():
@@ -104,32 +104,58 @@ def main():
             ax_l.annotate(
                 str(row["tag"]),
                 xy=(float(row["max_abs_cte_m"]), float(row["sim_time_s"])),
-                xytext=(4, 4),
+                xytext=(10, 8),
                 textcoords="offset points",
-                fontsize=7.5,
+                fontsize=7,
                 color="#222222",
+                bbox=dict(boxstyle="round,pad=0.2", facecolor="white", edgecolor="none", alpha=0.85),
+                arrowprops=dict(arrowstyle="-", color="grey", lw=0.5),
                 zorder=5,
             )
 
-    ax_l.axvline(0.15, color="#d62728", linestyle="--", linewidth=1.3, label="CTE limit")
-    ax_l.axhline(args.nominal_time, color="#2ca02c", linestyle=":", linewidth=1.4,
-                 label="planner-v2 nominal")
-    ax_l.set_xlabel("max |CTE| [m]", fontsize=10)
-    ax_l.set_ylabel("Lap Time [s]", fontsize=10)
+    ax_l.axvline(0.15, color="#d62728", linestyle="--", linewidth=1.3)
+    ax_l.annotate(
+        "CTE limit",
+        xy=(0.15, 0.96),
+        xycoords=ax_l.get_xaxis_transform(),
+        xytext=(-4, 0),
+        textcoords="offset points",
+        rotation=90,
+        va="top",
+        ha="right",
+        fontsize=8,
+        color="#d62728",
+    )
+    ax_l.axhline(args.nominal_time, color="#2ca02c", linestyle=":", linewidth=1.4)
+    ax_l.set_xlabel("Max |CTE| [m]", fontsize=10)
+    ax_l.set_ylabel("Lap time [s]", fontsize=10)
     ax_l.set_title("Lap Time vs Max Cross-Track Error", fontsize=11)
     ax_l.grid(True, alpha=0.3)
 
-    ax_r.axvline(10.3, color="#d62728", linestyle="--", linewidth=1.3,
-                 label="friction limit (mu g = 10.3)")
+    ax_r.axvline(10.3, color="#d62728", linestyle="--", linewidth=1.3)
+    ax_r.annotate(
+        "friction limit (mu g = 10.3)",
+        xy=(10.3, 0.96),
+        xycoords=ax_r.get_xaxis_transform(),
+        xytext=(-4, 0),
+        textcoords="offset points",
+        rotation=90,
+        va="top",
+        ha="right",
+        fontsize=8,
+        color="#d62728",
+    )
     ax_r.axhline(args.nominal_time, color="#2ca02c", linestyle=":", linewidth=1.4)
-    ax_r.set_xlabel("Max Lateral Acceleration [m/s^2]", fontsize=10)
+    ax_r.set_xlabel("Max lateral acceleration [m/s²]", fontsize=10)
     ax_r.set_title("Lap Time vs Max Lateral Acceleration", fontsize=11)
     ax_r.grid(True, alpha=0.3)
 
+    fig.subplots_adjust(left=0.06, right=0.90, top=0.88, bottom=0.20, wspace=0.22)
+
     sm = plt.cm.ScalarMappable(cmap=cmap, norm=norm)
     sm.set_array([])
-    cbar = fig.colorbar(sm, ax=axes.ravel().tolist(), shrink=0.88, pad=0.02)
-    cbar.set_label("V_MAX [m/s]", fontsize=10)
+    cax = fig.add_axes([0.92, 0.28, 0.012, 0.55])
+    fig.colorbar(sm, cax=cax, label="V_MAX [m/s]")
 
     legend_handles = [
         Line2D([0], [0], marker="o", color="w", label="fric_safety = 0.9",
@@ -140,14 +166,13 @@ def main():
                markerfacecolor="#444444", markeredgecolor="black", markersize=8),
         Line2D([0], [0], marker="o", color="w", label="FAIL (hollow)",
                markerfacecolor="none", markeredgecolor="#444444", markeredgewidth=1.4, markersize=8),
-        Line2D([0], [0], color="#d62728", linestyle="--", lw=1.3, label="CTE / friction limit"),
         Line2D([0], [0], color="#2ca02c", linestyle=":", lw=1.4, label="planner-v2 nominal"),
     ]
     fig.legend(
         handles=legend_handles,
         loc="lower center",
-        bbox_to_anchor=(0.46, 0.01),
-        ncol=6,
+        bbox_to_anchor=(0.48, 0.02),
+        ncol=5,
         fontsize=8.5,
         frameon=True,
     )
@@ -156,7 +181,6 @@ def main():
         "Speed-limit sweep (scale 1.0): lap time vs tracking error and lateral acceleration",
         fontsize=12.5,
     )
-    fig.subplots_adjust(left=0.06, right=0.88, top=0.86, bottom=0.18, wspace=0.12)
 
     out_path = Path(args.out)
     out_path.parent.mkdir(parents=True, exist_ok=True)
