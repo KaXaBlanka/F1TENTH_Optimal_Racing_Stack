@@ -76,13 +76,13 @@ def _panel_worker(ref_csv, scale, queue):
         pass
 
     gs = fig.add_gridspec(
-        2, 3, width_ratios=[1.0, 1.0, 1.0], height_ratios=[1.0, 0.85]
+        2, 3, width_ratios=[1.0, 1.0, 1.0], height_ratios=[1.25, 0.85]
     )
     fig.subplots_adjust(
-        left=0.06, right=0.97, top=0.94, bottom=0.10, wspace=0.40, hspace=0.45
+        left=0.06, right=0.92, top=0.94, bottom=0.10, wspace=0.40, hspace=0.45
     )
-    ax_text = fig.add_subplot(gs[0, 0])
-    ax_map = fig.add_subplot(gs[0, 1:3])
+    ax_text = fig.add_subplot(gs[0, 0:2])
+    ax_map = fig.add_subplot(gs[0, 2])
     ax_v = fig.add_subplot(gs[1, 0])
     ax_cte = fig.add_subplot(gs[1, 1])
     ax_steer = fig.add_subplot(gs[1, 2])
@@ -91,13 +91,13 @@ def _panel_worker(ref_csv, scale, queue):
     ax_text.axis("off")
     status_artist = ax_text.text(
         0.0, 0.98, "RUNNING",
-        va="top", ha="left", fontsize=14, fontweight="bold", color="green",
-        family="monospace", clip_on=True, transform=ax_text.transAxes,
+        va="top", ha="left", fontsize=16, fontweight="bold", color="green",
+        family="monospace", clip_on=False, transform=ax_text.transAxes,
     )
     text_artist = ax_text.text(
-        0.0, 0.83, "Waiting for telemetry...",
-        va="top", ha="left", fontsize=11, family="monospace",
-        linespacing=1.6, clip_on=True, transform=ax_text.transAxes,
+        0.0, 0.84, "Waiting for telemetry...",
+        va="top", ha="left", fontsize=12, family="monospace",
+        linespacing=1.6, clip_on=False, transform=ax_text.transAxes,
     )
 
     # (b) Track map
@@ -113,7 +113,8 @@ def _panel_worker(ref_csv, scale, queue):
     ax_map.set_aspect("equal", adjustable="box")
     ax_map.set_anchor("C")
     ax_map.tick_params(labelsize=8)
-    fig.colorbar(trail_lc, ax=ax_map, fraction=0.03, pad=0.02, label="m/s")
+    cbar = fig.colorbar(trail_lc, ax=ax_map, fraction=0.05, pad=0.03, label="m/s")
+    cbar.ax.tick_params(labelsize=8)
 
     # (c) Rolling 20 s plots
     line_vt, = ax_v.plot([], [], "--", color="#ff7f0e", lw=1.2, label="v_target")
@@ -195,15 +196,16 @@ def _panel_worker(ref_csv, scale, queue):
 
         lines = [
             "Lap time : {:.2f} s".format(t_now),
-            "Speed    : {:.2f}/{:.2f} m/s".format(float(latest["v"]), float(latest["v_target"])),
+            "Speed    : {:.2f} / {:.2f} m/s".format(float(latest["v"]), float(latest["v_target"])),
             "Scale    : {:.2f}".format(float(scale)),
-            "Progress : {:.1f}% ({}/{})".format(prog_pct, int(latest["closest_idx"]), N),
+            "Progress : {:.1f} % ({}/{})".format(prog_pct, int(latest["closest_idx"]), N),
             "CTE      : {:+.3f} m".format(float(latest["cte"])),
             "Steering : {:+.1f} deg".format(math.degrees(float(latest["delta"]))),
-            "Wall dist: {:.3f} m".format(wall_d),
+            "Wall dist: {:.2f} m (approx.)".format(wall_d),
         ]
         if state["summary"]:
-            lines.append(state["summary"][:30])
+            for part in state["summary"].split(",", 1):
+                lines.append(part.strip()[:34])
         text_artist.set_text("\n".join(lines))
 
         # 15 s speed-colored trail
